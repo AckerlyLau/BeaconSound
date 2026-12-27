@@ -44,6 +44,7 @@ internal fun ReceiverScreen(
     status: Status, bluetooth: Boolean, stable: Boolean, preferred: String,
     onTransport: (Boolean) -> Unit, onBuffer: (Boolean) -> Unit, onOutput: () -> Unit,
     onSettings: () -> Unit, onHelp: () -> Unit, onToggle: () -> Unit,
+    batteryExempt: Boolean, onBatterySettings: () -> Unit,
 ) {
     BoxWithConstraints(Modifier.fillMaxSize().background(Paper).safeDrawingPadding()) {
         val wide = maxWidth >= 760.dp
@@ -64,7 +65,8 @@ internal fun ReceiverScreen(
             }
             val hero = @Composable { Monitor(status, bluetooth, stable, onToggle) }
             val controls = @Composable {
-                Controls(status, bluetooth, stable, preferred, onTransport, onBuffer, onOutput, onSettings)
+                Controls(status, bluetooth, stable, preferred, onTransport, onBuffer, onOutput, onSettings,
+                    batteryExempt, onBatterySettings)
             }
             if (wide) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
@@ -130,7 +132,7 @@ private fun Monitor(status: Status, bluetooth: Boolean, stable: Boolean, toggle:
             bluetooth -> "先在蓝牙设置中与 Windows 电脑配对"
             else -> "请将两台设备连入同一局域网"
         }
-        Text(hint, color = if (status.message.isEmpty()) Color(0xffbed6d5) else Color(0xffffd5a7),
+        Text(hint, color = if (status.message.isEmpty() || waiting) Color(0xffbed6d5) else Color(0xffffd5a7),
             fontSize = 14.sp, lineHeight = 21.sp, textAlign = TextAlign.Center)
         Spacer(Modifier.height(1.dp))
         Button(
@@ -179,6 +181,7 @@ private fun Controls(
     status: Status, bluetooth: Boolean, stable: Boolean, preferred: String,
     onTransport: (Boolean) -> Unit, onBuffer: (Boolean) -> Unit,
     onOutput: () -> Unit, onSettings: () -> Unit,
+    batteryExempt: Boolean, onBatterySettings: () -> Unit,
 ) {
     val enabled = !status.running
     val volume by ReceiverService.volume.collectAsStateWithLifecycle()
@@ -217,8 +220,18 @@ private fun Controls(
                 colors = SliderDefaults.colors(thumbColor = Teal, activeTrackColor = Teal,
                     inactiveTrackColor = Color(0xffdbe8e5)))
         }
+        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
+            .clickable(onClick = onBatterySettings).heightIn(min = 48.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("后台保活", color = Ink, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                Text(if (batteryExempt) "已忽略电池优化" else "建议允许后台运行，防锁屏断连",
+                    color = Muted, fontSize = 13.sp)
+            }
+            Text("设置  ›", color = Teal, fontSize = 14.sp)
+        }
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(if (enabled) "先连接耳机，再开始接收" else "停止接收后可更改设置",
+            Text(if (enabled) "先连接耳机，再开始接收" else "停止接收后可更改播放设备",
                 Modifier.weight(1f), color = Muted, fontSize = 13.sp)
             TextButton(onClick = onSettings) { Text("蓝牙设置", color = Teal) }
         }

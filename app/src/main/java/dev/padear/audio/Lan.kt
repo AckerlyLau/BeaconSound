@@ -1,7 +1,6 @@
 package dev.padear.audio
 
 import java.io.Closeable
-import java.io.IOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -124,17 +123,21 @@ internal class PcmWindow(private val emit: (ByteArray) -> Unit) {
     }
 }
 
-/** One password, one authenticated sender and one stream per listener lifetime. */
+/** The code belongs to the listener. Each connection gets a fresh key and sequence space. */
 internal class Lan(address: InetAddress, port: Int = PORT) : Closeable {
     val code = String(CharArray(12) { ALPHABET[random.nextInt(ALPHABET.length)] })
-    private val salt = ByteArray(16).also(random::nextBytes)
-    private val announcement = "PES1".toByteArray() + salt
-    private val key = SessionKey(code, salt)
+    private class Credentials(code: String) {
+        private val salt = ByteArray(16).also(random::nextBytes)
+        val announcement = "PES1".toByteArray() + salt
+        val key = SessionKey(code, salt)
+    }
+    private var credentials = Credentials(code)
     private val socket = DatagramSocket(InetSocketAddress(address, port)).apply { soTimeout = 400 }
     val localPort: Int get() = socket.localPort
-    private var peer: SocketAddress? = null
-    private var prefix = 0L
-    private var lastData = 0L
+
+    fun reset() {
+        credentials = Credentials(code)
+    }
 
     /** Blocking network loop. No call into the audio driver is made on this thread. */
     fun listen(onConnect: (String) -> Unit, onFrame: (ByteArray) -> Unit) {
@@ -142,12 +145,15 @@ internal class Lan(address: InetAddress, port: Int = PORT) : Closeable {
         val bytes = ByteArray(PCM_SIZE + 29)
         val packet = DatagramPacket(bytes, bytes.size)
         val window = PcmWindow(onFrame)
+        var peer: SocketAddress? = null
+        var prefix = 0L
+        var lastData = 0L
         var lastAckedSeq = 0
         var timeout = socket.soTimeout
         var lastAnnouncement = 0L
         while (!socket.isClosed) {
             val now = System.nanoTime()
-            if (peer != null && now - lastData > 4_000_000_000L) throw IOException("电脑连接超时")
+            if (peer != null && now - lastData >= 4_000_000_000L) return
             val nextTimeout = window.timeoutMs(now)
             if (timeout != nextTimeout) {
                 socket.soTimeout = nextTimeout
@@ -163,7 +169,7 @@ internal class Lan(address: InetAddress, port: Int = PORT) : Closeable {
             if (peer != null && peer != source) continue
             if (packet.length == 4 && peer == null && bytes.copyOf(4).contentEquals(query)) {
                 if (lastAnnouncement == 0L || now - lastAnnouncement > 100_000_000L) {
-                    send(announcement, source)
+                    send(credentials.announcement, source)
                     lastAnnouncement = now
                 }
                 continue
@@ -174,7 +180,7 @@ internal class Lan(address: InetAddress, port: Int = PORT) : Closeable {
             val seq = header.int
             if (window.seen(seq) || (peer != null && id != prefix)) continue
             if (peer == null && packet.length != 32) continue
-            val clear = key.decrypt(bytes, packet.length) ?: continue
+            val clear = credentials.key.decrypt(bytes, packet.length) ?: continue
             val probe = clear.contentEquals(play)
             if (peer == null) {
                 if (!probe) continue
@@ -189,7 +195,7 @@ internal class Lan(address: InetAddress, port: Int = PORT) : Closeable {
             if (!probe && clear.size != PCM_SIZE) continue
             lastData = System.nanoTime()
             if (probe || seq - lastAckedSeq >= 40) {
-                send(key.acknowledge(prefix, seq), source)
+                send(credentials.key.acknowledge(prefix, seq), source)
                 lastAckedSeq = seq
             }
             if (probe) window.probe(seq) else window.add(seq, clear, lastData)

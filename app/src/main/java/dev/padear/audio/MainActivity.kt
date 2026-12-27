@@ -8,8 +8,10 @@ import android.content.pm.PackageManager
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -34,6 +36,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 class MainActivity : ComponentActivity() {
     private val audio by lazy { getSystemService(AudioManager::class.java)!! }
     private var outputs by mutableStateOf<List<AudioDeviceInfo>>(emptyList())
+    private var batteryExempt by mutableStateOf(false)
     private val devices = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>) { outputs = audio.outputs() }
         override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>) { outputs = audio.outputs() }
@@ -56,6 +59,11 @@ class MainActivity : ComponentActivity() {
         audio.registerAudioDeviceCallback(devices, null)
     }
 
+    override fun onResume() {
+        super.onResume()
+        batteryExempt = getSystemService(PowerManager::class.java)!!.isIgnoringBatteryOptimizations(packageName)
+    }
+
     override fun onStop() {
         audio.unregisterAudioDeviceCallback(devices)
         super.onStop()
@@ -65,6 +73,27 @@ class MainActivity : ComponentActivity() {
     private fun settings() {
         try { startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) }
         catch (_: Exception) { toast("请在系统设置中打开蓝牙") }
+    }
+
+    @SuppressLint("BatteryLife")
+    private fun batterySettings() {
+        val app = Uri.fromParts("package", packageName, null)
+        val choices = buildList {
+            if (!batteryExempt) {
+                add(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, app))
+                add(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            }
+            add(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, app))
+        }
+        for (intent in choices) {
+            try {
+                startActivity(intent)
+                return
+            } catch (_: Exception) {
+                // Some device vendors omit the system battery settings screens.
+            }
+        }
+        toast("请在系统应用设置中允许声桥后台运行")
     }
 
     @SuppressLint("MissingPermission")
@@ -98,7 +127,11 @@ class MainActivity : ComponentActivity() {
                 .putExtra(ReceiverService.STABLE, stable)
                 .putExtra(ReceiverService.DEVICE, selected)
             if (computer != null) service.putExtra(ReceiverService.COMPUTER, computer)
-            startForegroundService(service)
+            try {
+                startForegroundService(service)
+            } catch (_: RuntimeException) {
+                toast("无法启动接收，请回到应用前台并检查权限")
+            }
         }
 
         fun chooseSource() {
@@ -137,6 +170,7 @@ class MainActivity : ComponentActivity() {
             onTransport = { bluetooth = it }, onBuffer = { stable = it },
             onOutput = { dialog = "outputs" }, onSettings = ::settings,
             onHelp = { dialog = "help" }, onToggle = ::toggle,
+            batteryExempt = batteryExempt, onBatterySettings = ::batterySettings,
         )
 
         if (dialog.isNotEmpty()) {
@@ -153,6 +187,7 @@ class MainActivity : ComponentActivity() {
                                 "1   在安卓系统中连接耳机，确认它能播放媒体声音。\n\n" +
                                 "2   电脑与本机连入同一局域网，点「开始接收」。\n\n" +
                                 "3   在 Windows 打开 PadEar.exe，输入这里显示的地址和连接码，点「开始发送」。\n\n" +
+                                "电脑停止发送后，本机会继续等待，连接码仍然有效。不再使用时请点「停止接收」以节省电量。\n\n" +
                                 "电脑会同时播放当前默认输出的声音。如遇卡顿，可停止接收后改为「稳定」。\n\n" +
                                 "没有局域网时，可先将电脑和本机蓝牙配对，再在两端选择「蓝牙直连」。",
                                 lineHeight = 23.sp,

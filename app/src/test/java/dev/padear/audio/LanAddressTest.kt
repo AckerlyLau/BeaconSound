@@ -28,4 +28,20 @@ class LanAddressTest {
         val hotspot = link("ap0", "192.168.43.1")
         assertEquals("192.168.43.1", selectLanAddress(networks, (excluded + hotspot).asSequence())?.hostAddress)
     }
+
+    @Test fun realWifiWinsOverVpnProxyAndUnmarkedVirtualLinks() {
+        val virtual = listOf("wg0", "utun3", "tailscale0", "dummy0", "docker0", "virbr1")
+            .map { link(it, "172.19.0.1") }
+        val fake = link("proxy0", "198.18.0.1", "198.19.255.254")
+        val lan = link("wlan0", "10.29.52.18")
+        val vpn = link("clash", "172.19.0.1", vpn = true)
+        assertEquals("10.29.52.18", selectLanAddress(listOf(vpn, lan))?.hostAddress)
+        for (links in listOf(virtual, listOf(fake))) {
+            assertNull(selectLanAddress(links))
+            assertNull(selectLanAddress(emptyList(), links.asSequence()))
+            assertEquals("10.29.52.18", selectLanAddress(links + lan)?.hostAddress)
+            assertEquals("10.29.52.18", selectLanAddress(emptyList(), (links + lan).asSequence())?.hostAddress)
+        }
+        assertEquals("172.19.0.1", selectLanAddress(listOf(link("ap0", "172.19.0.1")))?.hostAddress)
+    }
 }

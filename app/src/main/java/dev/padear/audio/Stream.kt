@@ -59,4 +59,5 @@ internal class LivePackets(private val bluetooth: Boolean, stable: Boolean) {
     }
 
     fun next(): ByteArray? = queue.poll(40, TimeUnit.MILLISECONDS)
+    fun clear() = queue.clear()
 }

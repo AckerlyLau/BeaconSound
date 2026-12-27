@@ -15,10 +15,14 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.graphics.drawable.Icon
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.media.MediaMetadata
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
 import android.net.ConnectivityManager
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -70,23 +74,42 @@ class ReceiverService : Service() {
     private val main = Handler(Looper.getMainLooper())
     private val audio by lazy { getSystemService(AudioManager::class.java)!! }
     private val notifications by lazy { getSystemService(NotificationManager::class.java)!! }
+    internal var localAddress = { getSystemService(ConnectivityManager::class.java)!!.lanAddress() }
+    private var media: MediaSession? = null
     private var current: Session? = null
     private var routedId = 0
     private val noisy = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            if (state.value.phase == Phase.PLAYING) finish("耳机已断开，已停止播放")
+            if (current != null) finish("耳机已断开，已停止接收")
         }
     }
     private val devices = object : AudioDeviceCallback() {
         override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>) {
+            val session = current ?: return
             val status = state.value
-            val lost = removed.firstOrNull {
-                it.id != 0 && (it.id == status.deviceId || it.id == routedId)
+            val lost = removed.firstOrNull { device ->
+                if (status.deviceId != 0 || routedId != 0) {
+                    device.id != 0 && (device.id == status.deviceId || device.id == routedId)
+                } else {
+                    // Before the first stream, a system-selected headset has no routed ID yet.
+                    device.isSink && (device.route().bluetooth || device.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                        device.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES || device.type == AudioDeviceInfo.TYPE_USB_HEADSET)
+                }
             }?.route() ?: return
-            if (status.phase == Phase.PLAYING && lost.bluetooth) {
-                // A profile switch can remove the old port before the new one appears.
-                // Output mutes a mismatched explicit route and enforces its own timeout.
-                if (status.deviceId != 0 || audio.outputs().any { routeMatches(lost, it.route()) }) return
+            if (lost.bluetooth) {
+                fun switchedProfile(): Boolean {
+                    val alternate = audio.outputs().firstOrNull { routeMatches(lost, it.route()) } ?: return false
+                    routedId = alternate.id
+                    return true
+                }
+                if (switchedProfile()) return
+                // Output mutes during a profile switch. Recheck even if the sender stops meanwhile.
+                if (status.phase == Phase.PLAYING && status.deviceId != 0) {
+                    main.postDelayed({
+                        if (current === session && !switchedProfile()) finish("选定的播放设备已断开")
+                    }, 2500)
+                    return
+                }
             }
             finish("选定的播放设备已断开")
         }
@@ -117,6 +140,14 @@ class ReceiverService : Service() {
             )
             state.value = config
             try {
+                val player = MediaSession(this, "PadEar")
+                media = player
+                player.setCallback(object : MediaSession.Callback() {
+                    override fun onStop() { if (media === player) finish("") }
+                    override fun onPause() = onStop()
+                }, main)
+                updateMedia("正在准备接收")
+                player.isActive = true
                 val notice = notification("正在准备接收")
                 if (Build.VERSION.SDK_INT >= 29) {
                     startForeground(NOTICE, notice, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
@@ -130,7 +161,28 @@ class ReceiverService : Service() {
                 finish("无法启动接收，请在前台打开应用后重试")
             }
         }
-        return START_NOT_STICKY
+        return if (current != null) START_REDELIVER_INTENT else START_NOT_STICKY
+    }
+
+    private fun updateMedia(text: String) {
+        val player = media ?: return
+        val status = state.value
+        val playback = when {
+            status.phase != Phase.PLAYING -> PlaybackState.STATE_BUFFERING
+            status.paused -> PlaybackState.STATE_PAUSED
+            else -> PlaybackState.STATE_PLAYING
+        }
+        player.setPlaybackState(PlaybackState.Builder()
+            .setActions(PlaybackState.ACTION_STOP or PlaybackState.ACTION_PAUSE)
+            .setState(playback, PlaybackState.PLAYBACK_POSITION_UNKNOWN,
+                if (playback == PlaybackState.STATE_PLAYING) 1f else 0f)
+            .build())
+        player.setMetadata(MediaMetadata.Builder()
+            .putString(MediaMetadata.METADATA_KEY_TITLE, "声桥 PadEar")
+            .putString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE, "声桥 PadEar")
+            .putString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE, text)
+            .putString(MediaMetadata.METADATA_KEY_ARTIST, text)
+            .build())
     }
 
     private fun notification(text: String): Notification {
@@ -144,24 +196,33 @@ class ReceiverService : Service() {
             .setContentTitle("声桥 PadEar")
             .setContentText(text)
             .setContentIntent(open)
-            .addAction(Notification.Action.Builder(null, "停止接收", stop).build())
+            .addAction(Notification.Action.Builder(Icon.createWithResource(this, android.R.drawable.ic_media_pause),
+                "停止接收", stop).build())
+            .setStyle(Notification.MediaStyle().setMediaSession(checkNotNull(media).sessionToken)
+                .setShowActionsInCompactView(0))
             .setOngoing(true).setOnlyAlertOnce(true).build()
     }
 
     private fun updateNotice(text: String) {
-        if (Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) return
         try {
+            updateMedia(text)
             notifications.notify(NOTICE, notification(text))
         } catch (e: RuntimeException) {
             Log.w("PadEar", "Notification update failed", e)
         }
     }
 
+    private fun releaseMedia() {
+        val player = media ?: return
+        media = null
+        player.isActive = false
+        player.release()
+    }
+
     private fun finish(message: String) {
         current?.close()
         current = null
+        releaseMedia()
         routedId = 0
         state.value = Status(message = message)
         levels.value = List(40) { 0f }
@@ -172,7 +233,7 @@ class ReceiverService : Service() {
     override fun onDestroy() {
         unregisterReceiver(noisy)
         audio.unregisterAudioDeviceCallback(devices)
-        if (current != null) finish("")
+        if (current != null) finish("") else releaseMedia()
         super.onDestroy()
     }
 
@@ -180,21 +241,8 @@ class ReceiverService : Service() {
         private val closed = AtomicBoolean(false)
         private val sockets = mutableListOf<Closeable>()
         private val packets = LivePackets(config.bluetooth, config.stable)
-        private var worker: Thread? = null
-        @Volatile private var duck = 1f
-        private val focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-            .setAudioAttributes(mediaAttributes)
-            .setOnAudioFocusChangeListener({ change ->
-                if (current === this) {
-                    when (change) {
-                        AudioManager.AUDIOFOCUS_LOSS -> finish("其他应用正在播放，接收已停止")
-                        AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> duck = 0f
-                        AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> duck = 0.2f
-                        AudioManager.AUDIOFOCUS_GAIN -> duck = 1f
-                    }
-                    if (current === this) state.value = state.value.copy(paused = duck == 0f)
-                }
-            }, main).build()
+        private var playback: Playback? = null
+        private var preferred: AudioRoute? = null
 
         private fun post(action: () -> Unit) {
             main.post { if (current === this) action() }
@@ -226,6 +274,11 @@ class ReceiverService : Service() {
                     .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PadEar:audio")
                 wake.acquire()
                 try {
+                    if (config.deviceId != 0) {
+                        preferred = checkNotNull(audio.outputs().find { it.id == config.deviceId }) {
+                            "指定的播放设备已断开"
+                        }.route()
+                    }
                     if (computer == null) network() else bluetooth(computer)
                 } finally {
                     wake.release()
@@ -242,32 +295,45 @@ class ReceiverService : Service() {
                 }
             } finally {
                 close()
-                worker?.join(1500)
                 post { finish(result) }
             }
         }
 
+        private fun waiting(ready: Status, reconnect: Boolean) = post {
+            val message = if (reconnect) "电脑已断开，等待重新连接" else ""
+            state.value = ready.copy(message = message)
+            levels.value = List(40) { 0f }
+            updateNotice(when {
+                reconnect -> message
+                ready.bluetooth -> "等待 ${ready.peer} 通过蓝牙连接"
+                else -> "等待局域网连接 · ${ready.address}"
+            })
+        }
+
         @Suppress("DEPRECATION")
         private fun network() {
-            val ip = checkNotNull(getSystemService(ConnectivityManager::class.java)!!.lanAddress()) {
-                "请连接同一 Wi-Fi、有线局域网或开启热点"
-            }
+            val ip = checkNotNull(localAddress()) { "请连接同一 Wi-Fi、有线局域网或开启热点" }
             val lan = own(Lan(ip))
-            post {
-                state.value = config.copy(phase = Phase.WAITING, address = ip.hostAddress!!, code = lan.code)
-                updateNotice("等待局域网连接 · ${ip.hostAddress}")
-            }
+            val ready = config.copy(phase = Phase.WAITING, address = ip.hostAddress!!, code = lan.code)
             val wifi = applicationContext.getSystemService(WifiManager::class.java)
             val mode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY
                 else WifiManager.WIFI_MODE_FULL_HIGH_PERF
             val lock = wifi?.createWifiLock(mode, "PadEar:stream")
             try {
-                lan.listen(onConnect = {
-                    try { lock?.acquire() } catch (e: RuntimeException) {
-                        Log.w("PadEar", "Wi-Fi lock unavailable", e)
+                try { lock?.acquire() } catch (e: RuntimeException) {
+                    Log.w("PadEar", "Wi-Fi lock unavailable", e)
+                }
+                waiting(ready, false)
+                while (!closed.get()) {
+                    try {
+                        lan.listen(::play, packets::add)
+                    } finally {
+                        stopStream()
                     }
-                    play(it)
-                }, onFrame = packets::add)
+                    if (closed.get()) break
+                    lan.reset()
+                    waiting(ready, true)
+                }
             } finally {
                 if (lock?.isHeld == true) lock.release()
             }
@@ -284,68 +350,115 @@ class ReceiverService : Service() {
             check(remote.bondState == BluetoothDevice.BOND_BONDED) { "请先与电脑配对" }
             val name = remote.name ?: address
             val server = own(adapter.listenUsingRfcommWithServiceRecord("PadEar", Stream.serviceId))
-            post {
-                state.value = config.copy(phase = Phase.WAITING, peer = name, address = adapter.name.orEmpty())
-                updateNotice("等待 $name 通过蓝牙连接")
-            }
+            val ready = config.copy(phase = Phase.WAITING, peer = name, address = adapter.name.orEmpty())
+            waiting(ready, false)
             while (!closed.get()) {
-                val client = server.accept()
-                if (client.remoteDevice != remote) {
-                    client.close()
-                    continue
-                }
-                own(client)
-                val input = DataInputStream(BufferedInputStream(client.inputStream))
-                val timeout = Runnable { closeSocket(client) }
-                main.postDelayed(timeout, 6000)
+                val client = own(server.accept())
                 try {
-                    Stream.readHello(input)
+                    if (client.remoteDevice != remote) continue
+                    val input = DataInputStream(BufferedInputStream(client.inputStream))
+                    val timeout = Runnable { closeSocket(client) }
+                    main.postDelayed(timeout, 6000)
+                    try {
+                        Stream.readHello(input)
+                    } finally {
+                        main.removeCallbacks(timeout)
+                    }
+                    play(name)
+                    client.outputStream.write(Stream.ready)
+                    while (!closed.get()) packets.add(Stream.readPacket(input))
+                } catch (_: IOException) {
+                    // Only the accepted connection ended. The RFCOMM server remains open.
                 } finally {
-                    main.removeCallbacks(timeout)
+                    synchronized(this) { sockets.remove(client) }
+                    closeSocket(client)
+                    stopStream()
                 }
-                play(name)
-                client.outputStream.write(Stream.ready)
-                while (!closed.get()) packets.add(Stream.readPacket(input))
-                return
+                if (!closed.get()) waiting(ready, true)
             }
         }
 
         private fun play(name: String) {
-            check(audio.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
-                "未获得音频焦点，请结束通话后重试"
-            }
-            worker = thread(name = "PadEar output") {
-                try {
-                    Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
-                    val device = if (config.deviceId == 0) null else checkNotNull(
-                        audio.outputs().firstOrNull { it.id == config.deviceId }
-                    ) { "指定的播放设备已断开" }
-                    Output(
-                        active = { !closed.get() },
-                        gain = { volume.value * duck },
-                        report = { routed, peak ->
-                            val label = routed?.label().orEmpty()
-                            post {
-                                routedId = routed?.id ?: 0
-                                if (state.value.playingOn != label) state.value = state.value.copy(playingOn = label)
-                                levels.value = levels.value.drop(1) + peak
-                            }
-                        },
-                    ).use { output ->
-                        output.start(device, config.bluetooth, config.stable)
-                        post {
-                            state.value = state.value.copy(phase = Phase.PLAYING, peer = name, paused = duck == 0f)
-                            updateNotice("正在接收 · $name")
-                        }
-                        while (!closed.get()) packets.next()?.let(output::play)
-                    }
-                } catch (e: Exception) {
-                    Log.w("PadEar", "Playback failed", e)
-                    val hint = (e as? PlaybackError)?.message
-                    post { finish(hint ?: "播放失败，请检查耳机连接和系统媒体输出") }
-                } finally {
-                    audio.abandonAudioFocusRequest(focus)
+            val stream = Playback(name)
+            playback = stream
+            stream.start()
+        }
+
+        private fun stopStream() {
+            playback?.stop()
+            playback = null
+            packets.clear()
+        }
+
+        private inner class Playback(val name: String) {
+            @Volatile private var streamActive = true
+            @Volatile private var duck = 1f
+            private var worker: Thread? = null
+            private val focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(mediaAttributes)
+                .setOnAudioFocusChangeListener(::focusChanged, main).build()
+
+            private fun active() = streamActive && !closed.get()
+
+            private fun focusChanged(change: Int) {
+                if (current !== this@Session || !active()) return
+                duck = when (change) {
+                    AudioManager.AUDIOFOCUS_LOSS -> return finish("其他应用正在播放，接收已停止")
+                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> 0f
+                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> 0.2f
+                    AudioManager.AUDIOFOCUS_GAIN -> 1f
+                    else -> return
                 }
+                if (state.value.phase == Phase.PLAYING && state.value.paused != (duck == 0f)) showPlaying()
+            }
+
+            private fun showPlaying() {
+                state.value = state.value.copy(phase = Phase.PLAYING, peer = name, paused = duck == 0f, message = "")
+                updateNotice(if (duck == 0f) "暂时静音 · $name" else "正在接收 · $name")
+            }
+
+            fun start() {
+                check(audio.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                    "未获得音频焦点，请结束通话后重试"
+                }
+                worker = thread(name = "PadEar output") {
+                    try {
+                        Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+                        val device = preferred?.let { target ->
+                            val outputs = audio.outputs()
+                            outputs.find { it.id == target.id && it.type == target.type }
+                                ?: outputs.find { routeMatches(target, it.route()) }
+                                ?: throw PlaybackError("指定的播放设备已断开")
+                        }
+                        Output(::active, { volume.value * duck }, ::report).use { output ->
+                            output.start(device, config.bluetooth, config.stable)
+                            post { if (active()) showPlaying() }
+                            while (active()) packets.next()?.let(output::play)
+                        }
+                    } catch (e: Exception) {
+                        Log.w("PadEar", "Playback failed", e)
+                        val hint = (e as? PlaybackError)?.message
+                        post { finish(hint ?: "播放失败，请检查耳机连接和系统媒体输出") }
+                        this@Session.close()
+                    } finally {
+                        audio.abandonAudioFocusRequest(focus)
+                    }
+                }
+            }
+
+            private fun report(routed: AudioDeviceInfo?, peak: Float) {
+                val label = routed?.label().orEmpty()
+                post {
+                    if (!active()) return@post
+                    routedId = routed?.id ?: 0
+                    if (state.value.playingOn != label) state.value = state.value.copy(playingOn = label)
+                    levels.value = levels.value.drop(1) + peak
+                }
+            }
+
+            fun stop() {
+                streamActive = false
+                worker?.join()
             }
         }
     }
