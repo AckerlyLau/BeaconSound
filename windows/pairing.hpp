@@ -3,11 +3,7 @@
 #include <wincrypt.h>
 #include <vector>
 
-inline bool validCode(const std::string& code) {
-    return code.size() == 12 && code.find_first_not_of("ABCDEFGHJKLMNPQRSTUVWXYZ23456789") == std::string::npos;
-}
-
-// Only persist a code that has completed the encrypted handshake. DPAPI defaults to this user.
+// Only persist credentials received over a trusted pairing or verified by PLAY. DPAPI defaults to this user.
 inline bool saveCode(PCWSTR path, const std::string& code) {
     if (code.empty()) {
         auto result = RegDeleteKeyValueW(HKEY_CURRENT_USER, path, L"SavedCode");

@@ -2,6 +2,7 @@ package dev.padear.audio
 
 import android.Manifest
 import android.app.Notification
+import android.app.NotificationManager
 import android.app.Service
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
@@ -175,8 +176,48 @@ class PlaybackTest {
         }
     }
 
-    @Test @Config(shadows = [RecordingSession::class, TestRfcommServer::class])
-    fun bluetoothPeerCanReconnectAfterEofWithoutRestartingReceiver() {
+    @Test fun backgroundPairingPromptsOnlyWhileWaitingAndApprovalPersistsTemporaryCode() {
+        val app = RuntimeEnvironment.getApplication()
+        val prefs = Prefs(app)
+        prefs.rememberCode = false
+        withReceiver { service, _ ->
+            val status = ReceiverService.status
+            val code = status.value.code
+            val manager = service.getSystemService(NotificationManager::class.java)!!
+            val notices = shadowOf(manager)
+            val publicKey = java.security.KeyPairGenerator.getInstance("EC").apply {
+                initialize(java.security.spec.ECGenParameterSpec("secp256r1"))
+            }.generateKeyPair().public.encoded.takeLast(64).toByteArray()
+            TestSender(PORT).use { pc ->
+                for (approve in listOf(false, true)) {
+                    val id = ByteArray(8) { if (approve) 1 else 2 }
+                    pc.send("PEP1".toByteArray() + id + publicKey + byteArrayOf(2) + "PC".toByteArray())
+                    assertEquals("PEP2", String(pc.receive(), 0, 4))
+                    await { status.value.request != null }
+                    val notice = notices.allNotifications.single { it.channelId == "pairing" }
+                    assertEquals(NotificationManager.IMPORTANCE_HIGH, manager.getNotificationChannel("pairing").importance)
+                    assertEquals(MainActivity::class.java.name, shadowOf(notice.contentIntent).savedIntent.component!!.className)
+                    assertEquals(45_000L, notice.timeoutAfter)
+                    status.value.request!!.decide(approve)
+                    assertEquals(if (approve) 41 else 13, pc.receive().size)
+                    await { status.value.request == null }
+                    assertFalse(notices.allNotifications.any { it.channelId == "pairing" })
+                    assertEquals(approve, prefs.rememberCode)
+                }
+                assertEquals(code, prefs.pairingCode())
+                pc.query(code)
+                pc.play()
+                await { status.value.phase == Phase.STANDBY }
+                pc.send("PEB1".toByteArray())
+                pc.send("PEP1".toByteArray() + ByteArray(8) + publicKey + byteArrayOf(2) + "PC".toByteArray())
+                pc.send(pc.packet(2, "IDLE".toByteArray()))
+                assertArrayEquals(pc.packet(2 or Int.MIN_VALUE, Stream.ready), pc.receive())
+                assertNull(status.value.request)
+            }
+        }
+    }
+
+    private fun withBluetooth(test: (ReceiverService, TestRfcommServer, BluetoothDevice) -> Unit) {
         val controller = Robolectric.buildService(ReceiverService::class.java).create()
         val service = controller.get()
         shadowOf(service.application).grantPermissions(Manifest.permission.BLUETOOTH_CONNECT)
@@ -188,7 +229,19 @@ class PlaybackTest {
             val intent = Intent().putExtra(ReceiverService.COMPUTER, remote.address)
             assertEquals(Service.START_REDELIVER_INTENT, service.onStartCommand(intent, 0, 1))
             await { ReceiverService.status.value.phase == Phase.WAITING }
-            val server = TestRfcommServer.latest
+            test(service, TestRfcommServer.latest, remote)
+        } finally {
+            val bluetooth = ReceiverService.status.value.bluetooth
+            controller.destroy()
+            // Robolectric's close() alone does not unblock the fake server's accept().
+            if (bluetooth) TestRfcommServer.latest.deviceConnected(remote)
+            await { !ShadowPowerManager.getLatestWakeLock().isHeld }
+        }
+    }
+
+    @Test @Config(shadows = [RecordingSession::class, TestRfcommServer::class, TestMulticastLock::class])
+    fun bluetoothPeerCanReconnectAfterEofWithoutRestartingReceiver() {
+        withBluetooth { service, server, remote ->
             val media = RecordingSession.latest
             repeat(2) {
                 val socket = shadowOf(server.deviceConnected(remote))
@@ -203,11 +256,51 @@ class PlaybackTest {
                 assertFalse(shadowOf(service).isStoppedBySelf)
                 assertEquals(PlaybackState.STATE_BUFFERING, media.state)
             }
-        } finally {
-            controller.destroy()
-            // Robolectric's close() alone does not unblock the fake server's accept().
-            TestRfcommServer.latest.deviceConnected(remote)
-            await { !ShadowPowerManager.getLatestWakeLock().isHeld }
+        }
+    }
+
+    @Test @Config(shadows = [RecordingSession::class, TestRfcommServer::class, TestMulticastLock::class])
+    fun bluetoothOfferCanFallBackOnTheSameSocketOrHandOffAnAuthenticatedLanStream() {
+        withBluetooth { service, server, remote ->
+            val code = Prefs(service).pairingCode()
+            val status = ReceiverService.status
+            for (mode in listOf("offline", "fallback", "upgrade")) {
+                val offline = mode == "offline"
+                service.localAddress = { if (offline) null else InetAddress.getByName("127.0.0.1") as Inet4Address }
+                val socket = shadowOf(server.deviceConnected(remote))
+                socket.inputStreamFeeder.use { data ->
+                    data.write("PEA2".toByteArray())
+                    data.flush()
+                    val offer = if (offline) Stream.offer() else Stream.offer("127.0.0.1", PORT, code)
+                    val reply = socket.outputStreamSink
+                    await { reply.available() >= offer.size }
+                    assertArrayEquals(offer, reply.readNBytes(offer.size))
+                    assertEquals(Phase.WAITING, status.value.phase)
+                    if (mode != "upgrade") {
+                        data.write(byteArrayOf('B'.code.toByte(), 0, 0))
+                        data.flush()
+                        await { status.value.phase == Phase.STANDBY }
+                        assertTrue(status.value.bluetooth)
+                        if (!offline) Lan(port = PORT).close() // The unused UDP probe has been released.
+                    } else {
+                        TestSender(PORT).use { pc ->
+                            pc.query(code, discover = true)
+                            pc.play()
+                            assertEquals(Phase.WAITING, status.value.phase)
+                            data.write('W'.code)
+                            data.flush()
+                            await { status.value.phase == Phase.STANDBY && !status.value.bluetooth }
+                            assertEquals(code, status.value.code)
+                            pc.send(pc.packet(2, ByteArray(PCM_SIZE) { 11 }))
+                            await { status.value.phase == Phase.PLAYING }
+                            pc.send(pc.packet(3, "STOP".toByteArray()))
+                        }
+                    }
+                }
+                await { status.value.phase == Phase.WAITING }
+                assertEquals(mode != "upgrade", status.value.bluetooth)
+                assertFalse(shadowOf(service).isStoppedBySelf)
+            }
         }
     }
 

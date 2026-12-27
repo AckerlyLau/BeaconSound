@@ -159,25 +159,73 @@ internal class Lan(address: InetAddress? = null, port: Int = PORT, val code: Str
         else InetSocketAddress(address, port)).apply { soTimeout = 400 }
     val localPort: Int get() = socket.localPort
 
+    private class Peer(val address: InetSocketAddress, val prefix: Long, val sequence: Int)
+    private var accepted: Peer? = null
+
     fun reset() {
+        accepted = null
         credentials = Credentials(code)
     }
 
-    /** Blocking network loop. No call into the audio driver is made on this thread. */
-    fun listen(onConnect: (String) -> Unit, onFrame: (ByteArray) -> Unit, onIdle: () -> Unit = {}) {
-        // One extra byte distinguishes an oversized, truncated datagram from a valid frame.
+    /** Also used for the initial Wi-Fi probe while RFCOMM awaits the transport choice. */
+    fun accept(pairing: LanPairing? = null) {
+        val bytes = ByteArray(126) // One more than the largest valid PEP1.
+        val packet = DatagramPacket(bytes, bytes.size)
+        var lastAnnouncement = 0L
+        socket.soTimeout = 200
+        try {
+            while (true) {
+                pairing?.tick(code, ::send)
+                try {
+                    packet.length = bytes.size
+                    socket.receive(packet)
+                } catch (_: SocketTimeoutException) { continue }
+                val source = packet.socketAddress as InetSocketAddress
+                when {
+                    packet.length == 4 && bytes.copyOf(4).contentEquals(query) ||
+                        packet.length == 20 && bytes.copyOf(4).contentEquals(discovery) &&
+                        MessageDigest.isEqual(tag, bytes.copyOfRange(4, 20)) -> {
+                        val received = System.nanoTime()
+                        if (lastAnnouncement == 0L || received - lastAnnouncement >= 100_000_000L) {
+                            send(credentials.announcement, source)
+                            lastAnnouncement = received
+                        }
+                    }
+                    packet.length == 32 -> {
+                        val header = ByteBuffer.wrap(bytes)
+                        val id = header.long
+                        val seq = header.int
+                        if (seq <= 0 || !credentials.key.decrypt(bytes, 32).contentEquals(play)) continue
+                        send(credentials.key.acknowledge(id, seq), source)
+                        accepted = Peer(source, id, seq)
+                        return
+                    }
+                    else -> pairing?.handle(source, bytes.copyOf(packet.length))?.let { send(it, source) }
+                }
+            }
+        } finally {
+            pairing?.clear()
+        }
+    }
+
+    fun listen(
+        onConnect: (String) -> Unit, onFrame: (ByteArray) -> Unit, onIdle: () -> Unit = {},
+        pairing: LanPairing? = null,
+    ) {
+        if (accepted == null) accept(pairing)
+        val peer = checkNotNull(accepted)
+        val prefix = peer.prefix
         val bytes = ByteArray(PCM_SIZE + 29)
         val packet = DatagramPacket(bytes, bytes.size)
         val window = PcmWindow(onFrame)
-        var peer: SocketAddress? = null
-        var prefix = 0L
-        var lastData = 0L
-        var lastAckedSeq = 0
+        window.probe(peer.sequence)
+        var lastAckedSeq = peer.sequence
+        var lastData = System.nanoTime()
         var timeout = socket.soTimeout
-        var lastAnnouncement = 0L
+        onConnect(peer.address.address.hostAddress ?: "Windows")
         while (true) {
             val now = System.nanoTime()
-            if (peer != null && now - lastData >= 4_000_000_000L) return
+            if (now - lastData >= 4_000_000_000L) return
             val nextTimeout = window.timeoutMs(now)
             if (timeout != nextTimeout) {
                 socket.soTimeout = nextTimeout
@@ -190,32 +238,13 @@ internal class Lan(address: InetAddress? = null, port: Int = PORT, val code: Str
                 continue
             }
             val source = packet.socketAddress
-            if (peer != null && peer != source) continue
-            if (peer == null && (packet.length == 4 || packet.length == 20)) {
-                val valid = if (packet.length == 4) bytes.copyOf(4).contentEquals(query)
-                    else bytes.copyOf(4).contentEquals(discovery) &&
-                        MessageDigest.isEqual(tag, bytes.copyOfRange(4, 20))
-                val received = System.nanoTime()
-                if (valid && (lastAnnouncement == 0L || received - lastAnnouncement >= 100_000_000L)) {
-                    send(credentials.announcement, source)
-                    lastAnnouncement = received
-                }
-                continue
-            }
-            if (packet.length != 32 && packet.length != PCM_SIZE + 28) continue
+            if (peer.address != source || (packet.length != 32 && packet.length != PCM_SIZE + 28)) continue
             val header = ByteBuffer.wrap(bytes)
             val id = header.long
             val seq = header.int
-            if (window.seen(seq) || (peer != null && id != prefix)) continue
-            if (peer == null && packet.length != 32) continue
+            if (id != prefix || window.seen(seq)) continue
             val clear = credentials.key.decrypt(bytes, packet.length) ?: continue
             val probe = clear.contentEquals(play)
-            if (peer == null) {
-                if (!probe) continue
-                peer = source
-                prefix = id
-                onConnect(packet.address.hostAddress ?: "Windows")
-            }
             if (clear.contentEquals(stop)) {
                 window.flush()
                 return

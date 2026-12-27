@@ -17,8 +17,25 @@ internal object Stream {
     const val PCM_BYTES = 960 * 2 * 2
     val ready = "OK01".toByteArray()
 
-    fun readHello(input: DataInputStream) {
-        if (input.readInt() != 0x50454131) throw IOException("Expected PEA1")
+    fun readHello(input: DataInputStream): Boolean = when (input.readInt()) {
+        0x50454131 -> false // PEA1, direct Opus
+        0x50454132 -> true  // PEA2, offer LAN first
+        else -> throw IOException("Invalid Bluetooth hello")
+    }
+
+    fun offer(ip: String = "", port: Int = 0, code: String = ""): ByteArray {
+        val address = ip.toByteArray()
+        val key = code.toByteArray()
+        if (address.isEmpty() || port == 0 || key.size != 12) return "OK02".toByteArray() + ByteArray(4)
+        return ByteBuffer.allocate(8 + address.size + key.size)
+            .put("OK02".toByteArray()).put(address.size.toByte()).put(address)
+            .putShort(port.toShort()).put(key.size.toByte()).put(key).array()
+    }
+
+    fun chooseWifi(input: DataInputStream): Boolean = when (input.read()) {
+        'W'.code -> true
+        'B'.code -> false
+        else -> throw IOException("Invalid transport choice")
     }
 
     fun readPacket(input: DataInputStream): ByteArray {

@@ -15,6 +15,7 @@
 #include <vector>
 #include <atomic>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -22,11 +23,29 @@ using std::wstring;
 using Frame = std::array<short, 480>; // 240 stereo samples, little endian PCM16
 static_assert(sizeof(Frame) == 960);
 
+inline bool validCode(const std::string& code) {
+    return code.size() == 12 && code.find_first_not_of("ABCDEFGHJKLMNPQRSTUVWXYZ23456789") == std::string::npos;
+}
+
+using OnPair = std::function<void(const wstring&, const std::string&)>;
+
 struct Socket {
     SOCKET handle = INVALID_SOCKET;
     Socket() = default;
     Socket(const Socket&) = delete;
-    ~Socket() { if (handle != INVALID_SOCKET) closesocket(handle); }
+    ~Socket() { close(); }
+    void close() {
+        if (handle != INVALID_SOCKET) closesocket(handle);
+        handle = INVALID_SOCKET;
+    }
+    void openUdp() {
+        handle = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (handle == INVALID_SOCKET) throw wstring(L"无法创建局域网连接。");
+        BOOL off = FALSE, on = TRUE;
+        DWORD returned = 0;
+        WSAIoctl(handle, SIO_UDP_CONNRESET, &off, sizeof(off), nullptr, 0, &returned, nullptr, nullptr);
+        setsockopt(handle, SOL_SOCKET, SO_BROADCAST, (char*)&on, sizeof(on));
+    }
     void write(const void* data, int size) {
         const char* p = static_cast<const char*>(data);
         while (size > 0) {
@@ -51,6 +70,12 @@ struct Socket {
                                                WSAGetLastError() == WSAEMSGSIZE)))) return 0;
         if (len <= 0) throw wstring(L"未收到回复，请确认安卓端已开始接收。");
         return len;
+    }
+    void readExact(void* data, int size, ULONGLONG deadline, const std::atomic_bool& cancel) {
+        for (int count = 0; count < size;) {
+            if (cancel || GetTickCount64() >= deadline) throw wstring(L"蓝牙接收端没有响应。");
+            count += read(static_cast<char*>(data) + count, size - count, 150);
+        }
     }
 };
 
@@ -174,18 +199,13 @@ public:
         if (kdf) BCryptCloseAlgorithmProvider(kdf, 0);
     }
     wstring open(const wstring& address, const std::string& code, const std::atomic_bool& cancel,
-                 bool watching = false) {
+                 bool watching = false, USHORT port = 42868, ULONGLONG directUntil = 0) {
         sockaddr_in target{};
         target.sin_family = AF_INET;
-        target.sin_port = htons(42868);
+        target.sin_port = htons(port);
         if (!address.empty() && InetPtonW(AF_INET, address.c_str(), &target.sin_addr) != 1)
             throw wstring(L"请填写安卓端显示的 IPv4 地址。");
-        sock.handle = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-        if (sock.handle == INVALID_SOCKET) throw wstring(L"无法创建局域网连接。");
-        BOOL off = FALSE, on = TRUE;
-        DWORD returned = 0;
-        WSAIoctl(sock.handle, SIO_UDP_CONNRESET, &off, sizeof(off), nullptr, 0, &returned, nullptr, nullptr);
-        setsockopt(sock.handle, SOL_SOCKET, SO_BROADCAST, (char*)&on, sizeof(on));
+        sock.openUdp();
         const auto tag = discoverTag(code);
         BYTE request[20] = {'P','E','D','1'}, response[64];
         memcpy(request + 4, tag.data(), tag.size());
@@ -204,6 +224,12 @@ public:
         // Remain unconnected until we know the sender of PES1. Never broadcast PEQ1.
         bool found = !cancel && !address.empty() && ask(target) && receive(true);
         for (int round = 0; !found && !cancel && round < (watching ? 1 : 6); ++round) {
+            if (directUntil) {
+                // A Bluetooth offer names one endpoint. Do not broadcast or select another tablet.
+                if (GetTickCount64() + 200 > directUntil) break;
+                found = ask(target) && receive(true);
+                continue;
+            }
             bool sent = false;
             for (auto ip : broadcastTargets(sock.handle)) {
                 auto to = target;
@@ -223,9 +249,11 @@ public:
         InetNtopW(AF_INET, &target.sin_addr, actual, ARRAYSIZE(actual));
         setup(code, response + 4);
         for (int i = 0; i < 5 && !cancel; ++i) {
+            if (directUntil && GetTickCount64() >= directUntil) break;
             transmit("PLAY", 4);
             // Duplicate broadcasts may have queued additional PES1 replies. They are not retries.
-            const auto deadline = GetTickCount64() + 500;
+            auto deadline = GetTickCount64() + 500;
+            if (directUntil) deadline = std::min(deadline, directUntil);
             while (!cancel) {
                 auto now = GetTickCount64();
                 if (now >= deadline) break;
@@ -265,9 +293,7 @@ class BluetoothSender final : public Sender {
     OpusEncoder* encoder = nullptr;
     std::array<short, 1920> buffer{};
     size_t used = 0;
-public:
-    ~BluetoothSender() override { if (encoder) opus_encoder_destroy(encoder); }
-    void open(BTH_ADDR address, const std::atomic_bool& cancel) {
+    static void connectDevice(Socket& sock, BTH_ADDR address, const std::atomic_bool& cancel) {
         SOCKADDR_BTH target{};
         target.addressFamily = AF_BTH;
         target.btAddr = address;
@@ -276,8 +302,9 @@ public:
         sock.handle = socket(AF_BTH, SOCK_STREAM, BTHPROTO_RFCOMM);
         if (sock.handle == INVALID_SOCKET) throw wstring(L"无法打开蓝牙，请检查适配器。");
         ULONG yes = 1;
-        setsockopt(sock.handle, SOL_RFCOMM, SO_BTH_AUTHENTICATE, (char*)&yes, sizeof(yes));
-        setsockopt(sock.handle, SOL_RFCOMM, SO_BTH_ENCRYPT, (char*)&yes, sizeof(yes));
+        if (setsockopt(sock.handle, SOL_RFCOMM, SO_BTH_AUTHENTICATE, (char*)&yes, sizeof(yes)) ||
+            setsockopt(sock.handle, SOL_RFCOMM, SO_BTH_ENCRYPT, (char*)&yes, sizeof(yes)))
+            throw wstring(L"无法启用安全蓝牙连接，请检查系统配对。");
         DWORD timeout = 2000;
         setsockopt(sock.handle, SOL_SOCKET, SO_SNDTIMEO, (char*)&timeout, sizeof(timeout));
         u_long nonBlocking = 1;
@@ -310,19 +337,80 @@ public:
         nonBlocking = 0;
         if (ioctlsocket(sock.handle, FIONBIO, &nonBlocking) != 0)
             throw wstring(L"无法恢复蓝牙传输模式。");
-        sock.write("PEA1", 4);
-        char reply[4];
-        const auto started = GetTickCount64();
-        for (int count = 0; count < 4;) {
-            if (cancel) return;
-            if (GetTickCount64() - started >= 4000) throw wstring(L"蓝牙接收端没有响应。");
-            count += sock.read(reply + count, 4 - count, 200);
-        }
-        if (memcmp(reply, "OK01", 4)) throw wstring(L"请使用配套的声桥接收端。");
+    }
+public:
+    explicit BluetoothSender(Socket& connected) {
         int error;
         encoder = opus_encoder_create(48000, 2, OPUS_APPLICATION_AUDIO, &error);
-        if (!encoder || opus_encoder_ctl(encoder, OPUS_SET_BITRATE(128000)) != OPUS_OK)
+        if (!encoder || opus_encoder_ctl(encoder, OPUS_SET_BITRATE(128000)) != OPUS_OK) {
+            if (encoder) opus_encoder_destroy(encoder);
             throw wstring(L"无法启动 Opus 编码器。");
+        }
+        std::swap(sock.handle, connected.handle);
+    }
+    ~BluetoothSender() override { if (encoder) opus_encoder_destroy(encoder); }
+
+    // Separate the byte protocol from RFCOMM so fragmented replies and handoffs can be tested over TCP.
+    static std::unique_ptr<LanSender> negotiate(Socket& stream, const std::atomic_bool& cancel,
+                                               const OnPair& onPair, bool& retryLegacy) {
+        auto deadline = GetTickCount64() + 4000;
+        char reply[4];
+        stream.write("PEA2", 4);
+        retryLegacy = true;
+        stream.readExact(reply, 4, deadline, cancel);
+        retryLegacy = false;
+        if (!memcmp(reply, "OK01", 4)) return {};
+        if (memcmp(reply, "OK02", 4)) throw wstring(L"请使用配套的声桥接收端。");
+        BYTE length, tail[3];
+        stream.readExact(&length, 1, deadline, cancel);
+        if (length >= INET_ADDRSTRLEN) throw wstring(L"无效的蓝牙配对地址。");
+        std::string ip(length, 0);
+        stream.readExact(ip.data(), length, deadline, cancel);
+        stream.readExact(tail, 3, deadline, cancel);
+        USHORT port = (tail[0] << 8) | tail[1];
+        if (tail[2] > 12) throw wstring(L"无效的蓝牙配对信息。");
+        std::string code(tail[2], 0);
+        stream.readExact(code.data(), tail[2], deadline, cancel);
+        wstring address(ip.begin(), ip.end());
+        IN_ADDR parsed{};
+        if (port && validCode(code) && ip.find('\0') == std::string::npos &&
+            InetPtonW(AF_INET, address.c_str(), &parsed) == 1 && parsed.s_addr != INADDR_ANY &&
+            parsed.s_addr != INADDR_BROADCAST) {
+            onPair(address, code);
+            auto lan = std::make_unique<LanSender>();
+            try {
+                lan->open(address, code, cancel, false, port, GetTickCount64() + 2000);
+            } catch (const wstring&) {
+                lan.reset();
+            }
+            if (lan && !cancel) {
+                stream.write("W", 1);
+                return lan;
+            }
+        }
+        if (!cancel) stream.write("B", 1);
+        return {};
+    }
+
+    static std::unique_ptr<LanSender> open(Socket& sock, BTH_ADDR address, const std::atomic_bool& cancel,
+                                          const OnPair& onPair) {
+        connectDevice(sock, address, cancel);
+        if (cancel) return {};
+        bool retryLegacy = false;
+        try {
+            return negotiate(sock, cancel, onPair, retryLegacy);
+        } catch (const wstring&) {
+            // Pre-1.2 receivers close an unrecognised hello instead of sending OK01.
+            if (!retryLegacy || cancel) throw;
+            sock.close();
+            connectDevice(sock, address, cancel);
+            if (cancel) return {};
+            sock.write("PEA1", 4);
+            char reply[4];
+            sock.readExact(reply, 4, GetTickCount64() + 4000, cancel);
+            if (memcmp(reply, "OK01", 4)) throw wstring(L"请使用配套的声桥接收端。");
+        }
+        return {};
     }
     void idle() override {
         used = 0;

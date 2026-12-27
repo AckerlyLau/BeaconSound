@@ -4,11 +4,19 @@ import java.io.Closeable
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.security.KeyPairGenerator
+import java.security.MessageDigest
+import java.security.spec.ECGenParameterSpec
+import java.security.spec.X509EncodedKeySpec
 import java.util.concurrent.FutureTask
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
+import javax.crypto.KeyAgreement
+import javax.crypto.Mac
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
@@ -232,26 +240,130 @@ class LanTest {
         assertSame(next, frames[3])
     }
 
-    @Test fun windowsSenderInterop() {
+    @Test fun discoveryIsPublicButCredentialsRequireApprovalAndTheRequestKey() {
+        val pc = KeyPairGenerator.getInstance("EC").apply {
+            initialize(ECGenParameterSpec("secp256r1"))
+        }.generateKeyPair()
+        val code = "ABCDEFGHJKLM"
+        val source = InetSocketAddress(local, 1234)
+        val other = InetSocketAddress(local, 9999)
+        var clock = 0L
+        var prompt: PairRequest? = null
+        var saved: String? = null
+        var packet: ByteArray? = null
+        val server = LanPairing("平板", { saved = it }, { prompt = it }) { clock }
+        fun tick() = server.tick(code) { data, target -> assertEquals(source, target); packet = data }
+        val beacon = "PEB1".toByteArray()
+        val expected = "PEB2".toByteArray() + 6.toByte() + "平板".toByteArray()
+        assertArrayEquals(expected, server.handle(source, beacon))
+        assertNull(server.handle(source, beacon))
+        clock = 100
+        assertArrayEquals(expected, server.handle(source, beacon))
+
+        val id = ByteArray(8) { it.toByte() }
+        val hello = "PEP1".toByteArray() + id + pc.public.encoded.takeLast(64).toByteArray() +
+            byteArrayOf(2) + "PC".toByteArray()
+        val poll = "PEPW".toByteArray() + id
+        assertNull(server.handle(source, hello.copyOf().apply { fill(0, 12, 76) }))
+        assertNull(server.handle(source, hello.dropLast(1).toByteArray()))
+        assertNull(prompt)
+        val reply = server.handle(source, hello)!!
+        assertArrayEquals("PEP2".toByteArray() + id, reply.copyOf(12))
+        assertArrayEquals(expected.copyOfRange(4, expected.size), reply.copyOfRange(76, reply.size))
+        val request = checkNotNull(prompt)
+        assertEquals("PC", request.name)
+        assertEquals("127.0.0.1", request.ip)
+        assertArrayEquals(reply, server.handle(source, hello))
+        assertNull(server.handle(other, hello))
+        assertSame(request, prompt)
+        assertNull(server.handle(source, poll))
+        tick()
+        assertNull(saved)
+        assertNull(packet)
+
+        val xy = reply.copyOfRange(12, 76)
+        val transcript = hello.copyOfRange(4, 76) + xy
+        val digest = MessageDigest.getInstance("SHA-256").digest("PadEar-Pair-SAS-v1".toByteArray() + transcript)
+        assertEquals((java.math.BigInteger(1, digest.copyOf(4)).mod(10000.toBigInteger())).toString().padStart(4, '0'),
+            request.sas)
+        request.decide(true)
+        tick()
+        assertNull(prompt)
+        assertEquals(code, saved)
+        val encrypted = checkNotNull(packet)
+        assertEquals(41, encrypted.size)
+        val header = "PEP3".toByteArray() + id
+        assertArrayEquals(header + 1.toByte(), encrypted.copyOf(13))
+        val remote = java.security.KeyFactory.getInstance("EC").generatePublic(
+            X509EncodedKeySpec(pc.public.encoded.dropLast(64).toByteArray() + xy))
+        val shared = KeyAgreement.getInstance("ECDH").run { init(pc.private); doPhase(remote, true); generateSecret() }
+        val key = Mac.getInstance("HmacSHA256").run {
+            init(SecretKeySpec(shared, "HmacSHA256"))
+            doFinal("PadEar-Pair-Key-v1".toByteArray() + transcript).copyOf(16)
+        }
+        val decrypt = Cipher.getInstance("AES/GCM/NoPadding")
+        decrypt.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, id + byteArrayOf(0, 0, 0, 1)))
+        decrypt.updateAAD(header)
+        assertArrayEquals(code.toByteArray(), decrypt.doFinal(encrypted, 13, 28))
+        assertArrayEquals(encrypted, server.handle(source, poll))
+        assertNull(server.handle(other, poll))
+        clock += 5000
+        assertNull(server.handle(source, poll))
+
+        saved = null
+        for (timeout in listOf(false, true)) {
+            packet = null
+            assertNotNull(server.handle(source, hello))
+            val waiting = checkNotNull(prompt)
+            if (timeout) clock += 45_000
+            waiting.decide(timeout) // A late approval must also be denied.
+            tick()
+            assertArrayEquals(header + 0.toByte(), packet)
+            assertNull(prompt)
+            assertNull(saved)
+            clock += 5000
+        }
+    }
+
+    @Test fun windowsSenderInterop() = runWindows()
+    @Test fun windowsPairingInterop() = runWindows("--pair")
+    @Test fun windowsBluetoothUpgradeInterop() = runWindows("--wifi")
+
+    private fun runWindows(mode: String? = null) {
         val exe = System.getenv("PADEAR_PROBE")
         assumeTrue(!exe.isNullOrBlank())
         Lan(local).use { listener ->
             var count = 0
             val idleAt = mutableListOf<Int>()
             var peak = 0f
+            val prompt = AtomicReference<PairRequest?>()
+            val saved = AtomicReference<String>()
+            val requests = LanPairing("PadEar Test", saved::set, prompt::set)
             val run = FutureTask {
                 listener.listen({}, {
                     count++
                     peak = maxOf(peak, Stream.peak(ByteBuffer.wrap(it)))
-                }, { idleAt += count })
+                }, { idleAt += count }, requests)
             }
             thread(isDaemon = true) { run.run() }
-            val process = ProcessBuilder(exe, local.hostAddress, listener.code).inheritIO().start()
+            val process = ProcessBuilder(exe, mode ?: local.hostAddress,
+                if (mode == "--pair") local.hostAddress else listener.code)
+                .redirectError(ProcessBuilder.Redirect.INHERIT).start()
             try {
+                if (mode == "--pair") {
+                    val line = FutureTask { process.inputStream.bufferedReader().readLine() }
+                    thread(isDaemon = true) { line.run() }
+                    val digits = line.get(20, TimeUnit.SECONDS)
+                    val request = checkNotNull(prompt.get()) { "Missing prompt, probe reported $digits" }
+                    assertEquals("SAS " + request.sas, digits)
+                    request.decide(true)
+                    process.outputStream.bufferedWriter().use { it.write(listener.code + "\n") }
+                }
                 assertTrue(process.waitFor(30, TimeUnit.SECONDS))
                 assertEquals(0, process.exitValue())
                 run.get(5, TimeUnit.SECONDS)
                 assertEquals(listOf(0, 400), idleAt)
+                if (mode == "--pair") assertEquals(listener.code, saved.get())
                 assertEquals(800, count)
                 assertTrue(peak in 0.09f..0.11f)
             } finally {

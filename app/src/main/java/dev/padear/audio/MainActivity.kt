@@ -48,6 +48,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        ReceiverService.appVisible = true
+    }
+
+    override fun onStop() {
+        ReceiverService.appVisible = false
+        super.onStop()
+    }
+
     override fun onResume() {
         super.onResume()
         val allowed = Settings.canDrawOverlays(this)
@@ -126,10 +136,11 @@ class MainActivity : ComponentActivity() {
         var bluetooth by rememberSaveable { mutableStateOf(status.bluetooth) }
         var stable by rememberSaveable { mutableStateOf(status.stable) }
         var dialog by rememberSaveable { mutableStateOf("") }
-        var rememberCode by remember { mutableStateOf(prefs.rememberCode) }
+        var rememberCode by remember(status.running) { mutableStateOf(prefs.rememberCode) }
         var autoStart by remember { mutableStateOf(prefs.autoStart) }
         var paired by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
         val active = status.running
+        LaunchedEffect(active, status.bluetooth) { if (active) bluetooth = status.bluetooth }
         var idleCode by remember(active, rememberCode) {
             mutableStateOf(if (active) "" else prefs.pairingCode())
         }
@@ -179,7 +190,7 @@ class MainActivity : ComponentActivity() {
             }
             val permissions = buildList {
                 if (bluetooth && Build.VERSION.SDK_INT >= 31) add(Manifest.permission.BLUETOOTH_CONNECT)
-                if (!bluetooth && Build.VERSION.SDK_INT >= 37) add(Manifest.permission.ACCESS_LOCAL_NETWORK)
+                if (Build.VERSION.SDK_INT >= 37) add(Manifest.permission.ACCESS_LOCAL_NETWORK)
                 if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
             }.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
             if (permissions.isEmpty()) chooseSource() else ask.launch(permissions.toTypedArray())
@@ -196,7 +207,10 @@ class MainActivity : ComponentActivity() {
             rememberCode = rememberCode, onRememberCode = { prefs.rememberCode = it; rememberCode = it },
         )
 
-        if (dialog == "background") {
+        val request = status.request
+        if (request != null) {
+            key(request) { PairDialog(request, request::decide) }
+        } else if (dialog == "background") {
             BackgroundDialog(batteryExempt, ::batterySettings, ::appDetails, autoStart,
                 { prefs.autoStart = it; autoStart = it }, overlayEnabled, ::changeOverlay,
                 prefs.lastStop, onDismiss = { dialog = "" })
@@ -212,10 +226,10 @@ class MainActivity : ComponentActivity() {
                             Text(
                                 "1   声音跟随本机系统媒体输出。可以随时切换耳机或扬声器，电脑连接会保持。\n\n" +
                                 "2   电脑与本机连入同一局域网，点「开始接收」。\n\n" +
-                                "3   在 Windows 打开 PadEar.exe，输入配对码，点「开始发送」。无法自动发现时再填本机地址。\n\n" +
+                                "3   电脑点「搜索配对」选择本机，或填本机地址点「请求配对」。核对两端 4 位数字，一致后点「允许并记住」。也可手动输入配对码。\n\n" +
                                 "电脑停止发送后，本机会继续等待，配对码仍然有效。不再使用时请点「停止接收」以节省电量。\n\n" +
                                 "两端记住配对码后可自动重连。重置配对码会让旧电脑失效。电脑无声时可自动释放音频通道。\n\n" +
-                                "没有局域网时，可先将电脑和本机蓝牙配对，再在两端选择「蓝牙直连」。",
+                                "两端选择「蓝牙直连」并选中已配对的对方，声桥会通过蓝牙交换连接信息，优先使用局域网，不通时用蓝牙播放。",
                                 lineHeight = 23.sp,
                             )
                         } else {

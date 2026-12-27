@@ -40,6 +40,7 @@ class ScreenTest {
                 )
             }
         }
+        ui.onNodeWithText("可在电脑端直接搜索配对，或手动输入配对码").assertIsDisplayed()
         ui.onNodeWithText("192.168.1.27").assertIsDisplayed()
         ui.onNodeWithText("ABCD EFGH 2345").assertIsDisplayed()
         ui.onNodeWithText("重置").performClick()
@@ -51,6 +52,20 @@ class ScreenTest {
         assertTrue(settings)
         ui.onNodeWithText("停止接收").performScrollTo().performClick()
         assertTrue(stop)
+    }
+
+    @Test fun pairingDialogShowsTheRequesterAndLeadingZerosAndForwardsBothChoices() {
+        val answers = mutableListOf<Boolean>()
+        ui.setContent {
+            MaterialTheme {
+                PairDialog(PairRequest("Desk", "10.29.1.2", "0482")) { answers.add(it) }
+            }
+        }
+        ui.onNodeWithText("Desk（10.29.1.2）请求连接本机").assertIsDisplayed()
+        ui.onNodeWithText("0482").assertIsDisplayed()
+        ui.onNodeWithText("拒绝").performClick()
+        ui.onNodeWithText("允许并记住").performClick()
+        assertEquals(listOf(false, true), answers)
     }
 
     @Test fun autoStartIsOptInAndStartsLanOncePerLaunch() {

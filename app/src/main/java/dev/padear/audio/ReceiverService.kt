@@ -35,6 +35,11 @@ import java.io.BufferedInputStream
 import java.io.Closeable
 import java.io.DataInputStream
 import java.io.IOException
+import java.io.OutputStream
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -52,6 +57,7 @@ internal data class Status(
     val stable: Boolean = false,
     val paused: Boolean = false,
     val yielded: Boolean = false,
+    val request: PairRequest? = null,
 ) {
     val running get() = phase != Phase.IDLE
 }
@@ -67,6 +73,9 @@ class ReceiverService : Service() {
         const val STABLE = "stable"
         private const val CHANNEL = "audio"
         private const val NOTICE = 1
+        private const val PAIR_CHANNEL = "pairing"
+        private const val PAIR_NOTICE = 2
+        @Volatile internal var appVisible = false
         private val state = MutableStateFlow(Status())
         internal val status = state.asStateFlow()
         internal val volume = MutableStateFlow(0.75f)
@@ -88,6 +97,9 @@ class ReceiverService : Service() {
         super.onCreate()
         notifications.createNotificationChannel(
             NotificationChannel(CHANNEL, "音频接收", NotificationManager.IMPORTANCE_LOW)
+        )
+        notifications.createNotificationChannel(
+            NotificationChannel(PAIR_CHANNEL, "电脑配对请求", NotificationManager.IMPORTANCE_HIGH)
         )
     }
 
@@ -133,7 +145,6 @@ class ReceiverService : Service() {
                 } else startForeground(NOTICE, notice)
                 overlay.update(prefs.overlay)
                 val code = when {
-                    computer != null -> ""
                     flags and START_FLAG_REDELIVERY != 0 -> prefs.pairingCode()
                     else -> intent.getStringExtra(TEMP_CODE) ?: prefs.pairingCode()
                 }
@@ -169,17 +180,36 @@ class ReceiverService : Service() {
             .build())
     }
 
-    private fun notification(text: String): Notification {
+    private fun openApp(): PendingIntent {
         val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         val activity = Intent(this, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-        val open = PendingIntent.getActivity(this, 0, activity, flags)
+        return PendingIntent.getActivity(this, 0, activity, flags)
+    }
+
+    private fun pairingNotice(request: PairRequest?) {
+        try {
+            if (request == null) notifications.cancel(PAIR_NOTICE)
+            else if (!appVisible) notifications.notify(PAIR_NOTICE, Notification.Builder(this, PAIR_CHANNEL)
+                .setSmallIcon(R.drawable.ic_wave)
+                .setContentTitle("声桥 PadEar · 配对请求")
+                .setContentText(request.name + " 请求连接，点此核对并确认")
+                .setContentIntent(openApp())
+                .setVisibility(Notification.VISIBILITY_PRIVATE)
+                .setAutoCancel(true).setTimeoutAfter(45_000).build())
+        } catch (e: RuntimeException) {
+            Log.w("PadEar", "Pairing notification unavailable", e)
+        }
+    }
+
+    private fun notification(text: String): Notification {
+        val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         val stop = PendingIntent.getService(this, 1, Intent(this, javaClass).setAction(STOP), flags)
         return Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_wave)
             .setContentTitle("声桥 PadEar")
             .setContentText(text)
-            .setContentIntent(open)
+            .setContentIntent(openApp())
             .addAction(Notification.Action.Builder(Icon.createWithResource(this, android.R.drawable.ic_media_pause),
                 "停止接收", stop).build())
             .setStyle(Notification.MediaStyle().setMediaSession(checkNotNull(media).sessionToken)
@@ -206,6 +236,7 @@ class ReceiverService : Service() {
     private fun finish(message: String) {
         current?.close()
         current = null
+        pairingNotice(null)
         overlay.remove()
         prefs.stopped(message.ifEmpty { "已停止接收" })
         releaseMedia()
@@ -220,10 +251,10 @@ class ReceiverService : Service() {
         super.onDestroy()
     }
 
-    private inner class Session(val config: Status, val computer: String?, @Volatile var code: String) : Closeable {
+    private inner class Session(@Volatile var config: Status, val computer: String?, @Volatile var code: String) : Closeable {
         private val closed = AtomicBoolean(false)
         private val sockets = mutableListOf<Closeable>()
-        private val packets = LivePackets(config.bluetooth, config.stable)
+        @Volatile private var packets = LivePackets(config.bluetooth, config.stable)
         @Volatile private var playback: Playback? = null
         @Volatile private var listener: Lan? = null
         @Volatile private var yielded = false
@@ -234,11 +265,17 @@ class ReceiverService : Service() {
             main.post { if (current === this) action() }
         }
 
-        fun resetCode() {
-            if (computer != null || state.value.phase != Phase.WAITING) return
+        @Synchronized fun resetCode() {
+            if (config.bluetooth || state.value.phase != Phase.WAITING) return
             code = prefs.resetCode()
-            state.value = state.value.copy(code = code, message = "配对码已重置，请在电脑端重新配对")
+            pairingNotice(null)
+            state.value = state.value.copy(code = code, request = null, message = "配对码已重置，请在电脑端重新配对")
             listener?.close()
+        }
+
+        // A late approval must never write an old pairing code back after reset or stop.
+        @Synchronized private fun rememberPairing(approved: String) {
+            if (!closed.get() && approved == code) prefs.remember(approved)
         }
 
         @Synchronized private fun <T : Closeable> own(socket: T): T {
@@ -288,6 +325,7 @@ class ReceiverService : Service() {
 
         private fun currentIp() = try { localAddress()?.hostAddress.orEmpty() }
             catch (_: IOException) { "" }
+            catch (_: SecurityException) { "" }
 
         private fun waiting(ready: Status, reconnect: Boolean) = post {
             if (!ready.bluetooth && ready.code != code) return@post
@@ -323,7 +361,8 @@ class ReceiverService : Service() {
         }
 
         @Suppress("DEPRECATION")
-        private fun network() {
+        private fun network(upgraded: Lan? = null) {
+            var handoff = upgraded
             val cm = getSystemService(ConnectivityManager::class.java)!!
             val request = NetworkRequest.Builder()
                 .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
@@ -346,7 +385,9 @@ class ReceiverService : Service() {
                 while (!closed.get()) {
                     val pairing = code
                     try {
-                        listen(pairing)
+                        val first = handoff
+                        handoff = null
+                        listen(pairing, first)
                     } catch (e: IOException) {
                         if (closed.get()) break
                         if (pairing != code) continue
@@ -368,17 +409,25 @@ class ReceiverService : Service() {
             }
         }
 
-        private fun listen(pairing: String) {
-            val lan = own(openLan(pairing))
+        private fun listen(pairing: String, upgraded: Lan?) {
+            val lan = upgraded ?: own(openLan(pairing))
+            val requests = LanPairing(Build.MODEL, ::rememberPairing, prompt = { request ->
+                post {
+                    if (code == pairing && state.value.phase == Phase.WAITING) {
+                        state.value = state.value.copy(request = request)
+                        pairingNotice(request)
+                    }
+                }
+            })
             listener = lan
             try {
                 val ready = config.copy(phase = Phase.WAITING, code = pairing)
                 var reconnect = false
                 while (!closed.get() && pairing == code) {
-                    waiting(ready, reconnect)
+                    if (upgraded == null || reconnect) waiting(ready, reconnect)
                     try {
                         lan.listen({ name -> if (pairing == code) connected(name) },
-                            { frame -> if (pairing == code) audioFrame(frame) }, ::idle)
+                            { frame -> if (pairing == code) audioFrame(frame) }, ::idle, requests)
                     } finally {
                         stopStream()
                     }
@@ -390,6 +439,40 @@ class ReceiverService : Service() {
                 listener = null
                 synchronized(this) { sockets.remove(lan) }
                 lan.close()
+            }
+        }
+
+        // Only advertise credentials on the selected, bonded RFCOMM connection. Accept PLAY
+        // concurrently, but do not start playback until Windows commits the handoff with W.
+        private fun negotiate(input: DataInputStream, output: OutputStream, timeout: Runnable): Lan? {
+            val allowed = Build.VERSION.SDK_INT < 37 ||
+                checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED
+            val ip = if (allowed) currentIp() else ""
+            val lan = try { if (ip.isEmpty()) null else own(openLan(code)) }
+                catch (_: IOException) { null }
+                catch (_: SecurityException) { null }
+            var committed = false
+            try {
+                val probe = lan?.let {
+                    FutureTask { it.accept() }.also { task ->
+                        thread(name = "PadEar LAN probe", isDaemon = true) { task.run() }
+                    }
+                }
+                output.write(if (lan == null) Stream.offer() else Stream.offer(ip, lan.localPort, code))
+                main.postDelayed(timeout, 5000)
+                if (!Stream.chooseWifi(input)) return null
+                if (probe == null) throw IOException("LAN not offered")
+                try { probe.get(500, TimeUnit.MILLISECONDS) }
+                catch (e: ExecutionException) { throw IOException(e) }
+                catch (e: TimeoutException) { throw IOException(e) }
+                committed = true
+                return lan
+            } finally {
+                main.removeCallbacks(timeout)
+                if (!committed && lan != null) {
+                    synchronized(this) { sockets.remove(lan) }
+                    lan.close()
+                }
             }
         }
 
@@ -408,21 +491,21 @@ class ReceiverService : Service() {
             waiting(ready, false)
             while (!closed.get()) {
                 val client = own(server.accept())
+                var upgraded: Lan? = null
                 try {
-                    if (client.remoteDevice != remote) continue
+                    if (client.remoteDevice != remote || remote.bondState != BluetoothDevice.BOND_BONDED) continue
                     val input = DataInputStream(BufferedInputStream(client.inputStream))
                     val timeout = Runnable { closeSocket(client) }
                     main.postDelayed(timeout, 6000)
-                    try {
-                        Stream.readHello(input)
-                    } finally {
-                        main.removeCallbacks(timeout)
-                    }
-                    connected(name)
-                    client.outputStream.write(Stream.ready)
-                    while (!closed.get()) {
-                        val packet = Stream.readPacket(input)
-                        if (packet.isEmpty()) idle() else audioFrame(packet)
+                    val smart = try { Stream.readHello(input) } finally { main.removeCallbacks(timeout) }
+                    if (smart) upgraded = negotiate(input, client.outputStream, timeout)
+                    if (upgraded == null) {
+                        if (!smart) client.outputStream.write(Stream.ready)
+                        connected(name)
+                        while (!closed.get()) {
+                            val packet = Stream.readPacket(input)
+                            if (packet.isEmpty()) idle() else audioFrame(packet)
+                        }
                     }
                 } catch (_: IOException) {
                     // Only the accepted connection ended. The RFCOMM server remains open.
@@ -430,6 +513,13 @@ class ReceiverService : Service() {
                     synchronized(this) { sockets.remove(client) }
                     closeSocket(client)
                     stopStream()
+                }
+                if (upgraded != null) {
+                    synchronized(this) { sockets.remove(server) }
+                    closeSocket(server)
+                    config = config.copy(bluetooth = false)
+                    packets = LivePackets(false, config.stable)
+                    return network(upgraded)
                 }
                 if (!closed.get()) waiting(ready, true)
             }
@@ -445,7 +535,9 @@ class ReceiverService : Service() {
             text: String = if (yielded) "其他应用正在播放，已暂停接收" else "已连接 · 电脑静音中（已释放音频通道）",
         ) {
             levels.value = List(40) { 0f }
-            state.value = state.value.copy(phase = Phase.STANDBY, peer = peer, playingOn = "",
+            val current = state.value
+            val source = if (current.bluetooth && !config.bluetooth) config.copy(code = code, address = currentIp()) else current
+            state.value = source.copy(phase = Phase.STANDBY, peer = peer, playingOn = "",
                 yielded = yielded, paused = false, message = text)
             updateNotice(text)
         }

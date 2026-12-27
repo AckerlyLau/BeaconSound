@@ -1,5 +1,6 @@
 #include "capture.hpp"
 #include "pairing.hpp"
+#include "lan_pairing.hpp"
 #include <commctrl.h>
 #include <shellapi.h>
 #include <thread>
@@ -7,18 +8,20 @@
 namespace {
 constexpr UINT READY = WM_APP + 1, DONE = WM_APP + 2, TRAY = WM_APP + 3;
 constexpr UINT WATCHING = WM_APP + 4, PAIRED = WM_APP + 5, IDLE_STATE = WM_APP + 6;
+constexpr UINT TABLETS = WM_APP + 7, SHOW_SAS = WM_APP + 8, UPGRADED = WM_APP + 9;
 const UINT taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 const UINT showWindowMessage = RegisterWindowMessageW(L"PadEarShowWindow");
 constexpr int LAN = 101, BT = 102, GO = 103, TEST = 104, REFRESH = 105;
 constexpr int AUTOSTART = 109, CLOSE_TO_TRAY = 110, OPEN = 111, QUIT = 112;
 constexpr int AUDIO_OUTPUT = 113, AUDIO_REFRESH = 114, AUDIO_GUIDE = 115;
 constexpr int REMEMBER = 116, AUTO_CONNECT = 117, IDLE_RELEASE = 118;
+constexpr int SEARCH = 119, REQUEST = 120;
 constexpr int clientWidth = 620;
 constexpr wchar_t headphonesOnly[] = L"（仅耳机出声）";
 constexpr wchar_t runKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr COLORREF navy = RGB(17,45,52), green = RGB(0,103,85), mint = RGB(134,242,201),
     paper = RGB(244,247,246), white = RGB(255,255,255), muted = RGB(76,98,102);
-HWND rememberBox, autoBox, idleBox;
+HWND search, request, rememberBox, autoBox, idleBox;
 HWND mainWindow, ip, password, ipLabel, passwordLabel, paired, btLabel, btTip, refresh,
      go, test, lan, bt, status, startupBox, closeBox, audioOutput, audioRefresh, audioHint;
 std::vector<AudioEndpoint> virtualDevices;
@@ -28,7 +31,7 @@ bool trayAdded = false;
 HFONT regular, bold, heading, large;
 HBRUSH background, field;
 bool bluetooth = false, running = false, streaming = false, closing = false;
-bool watching = false, sleeping = false;
+bool watching = false, sleeping = false, pairing = false, upgraded = false;
 std::atomic_bool cancel(false), testTone(false), autoConnect(true);
 std::atomic_int peak(0);
 std::thread worker;
@@ -261,10 +264,10 @@ void refreshDevices() {
 }
 void switchMode(bool useBluetooth) {
     bluetooth = useBluetooth;
-    for (HWND h : {ipLabel, ip, passwordLabel, password, rememberBox}) ShowWindow(h, bluetooth ? SW_HIDE : SW_SHOW);
+    for (HWND h : {ipLabel, ip, passwordLabel, password, search, request}) ShowWindow(h, bluetooth ? SW_HIDE : SW_SHOW);
     for (HWND h : {paired, btLabel, btTip, refresh}) ShowWindow(h, bluetooth ? SW_SHOW : SW_HIDE);
     if (bluetooth) refreshDevices();
-    else message(L"请在安卓端点「开始接收」，输入配对码即可自动发现。");
+    else message(L"请在平板上点「开始接收」，再搜索配对。也可填地址直接请求配对。");
     InvalidateRect(mainWindow, nullptr, TRUE);
 }
 AudioChoice audioChoice() {
@@ -338,10 +341,10 @@ void showAudioGuide() {
         MessageBoxW(mainWindow, url, L"无法打开浏览器，请访问以下网址", MB_OK | MB_ICONINFORMATION);
 }
 void update() {
-    for (HWND h : {ip, password, lan, bt, paired, refresh, audioOutput, audioRefresh, idleBox}) EnableWindow(h, !running);
+    for (HWND h : {ip, password, lan, bt, paired, refresh, search, request, audioOutput, audioRefresh, idleBox}) EnableWindow(h, !running);
     EnableWindow(test, streaming && !cancel);
     EnableWindow(go, !running || !cancel);
-    SetWindowTextW(go, !running ? L"开始发送" : cancel ? L"正在停止…" : L"停止发送");
+    SetWindowTextW(go, !running ? L"开始发送" : cancel ? L"正在停止…" : pairing ? L"取消" : L"停止发送");
     updateTray();
     InvalidateRect(mainWindow, nullptr, TRUE);
 }
@@ -356,12 +359,22 @@ void requestExit() {
     message(L"正在关闭连接…");
 }
 void transfer(wstring address, std::string code, BTH_ADDR device, AudioChoice choice,
-              bool autoWatch, bool idleRelease) {
+              bool autoWatch, bool idleRelease, bool pairFirst) {
     wstring result;
     bool restoreFailed = false;
     HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     try {
         checkAudio(com, L"初始化音频服务失败");
+        auto savePair = [](const wstring& ipAddress, const std::string& secret) {
+            // Synchronous so the UI saves the actual credential before the LAN probe.
+            SendMessageW(mainWindow, PAIRED, (WPARAM)&ipAddress, (LPARAM)&secret);
+        };
+        if (pairFirst) {
+            code = PairExchange().request(address, cancel, [](const wstring& digits) {
+                SendMessageW(mainWindow, SHOW_SAS, 0, (LPARAM)digits.c_str());
+            });
+            if (!cancel) savePair(address, code);
+        }
         while (!cancel) {
             const auto started = Clock::now();
             if (autoWatch) PostMessageW(mainWindow, WATCHING, 0, 0);
@@ -369,14 +382,24 @@ void transfer(wstring address, std::string code, BTH_ADDR device, AudioChoice ch
             bool startedStream = false;
             try {
                 if (device) {
-                    auto link = std::make_unique<BluetoothSender>();
-                    link->open(device, cancel);
-                    sender = std::move(link);
+                    Socket rfcomm;
+                    auto wifi = BluetoothSender::open(rfcomm, device, cancel, [&](const wstring& offered, const std::string& key) {
+                        address = offered;
+                        code = key;
+                        if (!cancel) savePair(address, code);
+                    });
+                    if (wifi) {
+                        device = 0; // Subsequent reconnects use the verified LAN credentials.
+                        sender = std::move(wifi);
+                        PostMessageW(mainWindow, UPGRADED, 0, 0);
+                    } else if (!cancel) sender = std::make_unique<BluetoothSender>(rfcomm);
                 } else {
                     auto link = std::make_unique<LanSender>();
+                    const auto previous = address;
                     address = link->open(address, code, cancel, autoWatch);
                     sender = std::move(link);
-                    PostMessageW(mainWindow, PAIRED, 0, (LPARAM)new wstring(address));
+                    if (!cancel && (!pairFirst || previous != address)) savePair(address, code);
+                    pairFirst = false;
                 }
 
                 // Keep routeIdle signalled while probing. Only a verified peer may change audio.
@@ -416,10 +439,26 @@ void transfer(wstring address, std::string code, BTH_ADDR device, AudioChoice ch
     SetEvent(routeIdle);
     if (SUCCEEDED(com)) CoUninitialize();
     if (restoreFailed) result = L"未能完全恢复电脑输出。请检查 Windows 声音设置，接回原设备后重启声桥重试。";
+    else if (cancel && pairFirst) result = L"已取消配对。平板若仍显示请求，可点「拒绝」关闭。";
     else if (cancel || result.empty()) result = L"已停止发送。安卓端仍在等待时，可直接再次发送。";
     PostMessageW(mainWindow, DONE, 0, (LPARAM)new wstring(result));
 }
-void toggle(bool automatic = false) {
+void searchLan() {
+    cancel = false;
+    running = pairing = true;
+    update();
+    message(L"正在搜索等待配对的平板…");
+    worker = std::thread([] {
+        try {
+            auto found = searchTablets(cancel);
+            PostMessageW(mainWindow, TABLETS, 0, (LPARAM)new std::vector<Tablet>(std::move(found)));
+        } catch (const wstring& error) {
+            PostMessageW(mainWindow, DONE, 0, (LPARAM)new wstring(error));
+        }
+    });
+}
+
+void toggle(bool automatic = false, bool pairFirst = false) {
     if (running) {
         cancel = true;
         update();
@@ -445,7 +484,9 @@ void toggle(bool automatic = false) {
         }
         auto typed = entry(password);
         code.assign(typed.begin(), typed.end());
-        if (!validCode(code) || wstring(code.begin(), code.end()) != typed) {
+        if (!automatic && typed.empty()) pairFirst = true;
+        if (pairFirst && address.empty()) return searchLan();
+        if (!pairFirst && (!validCode(code) || wstring(code.begin(), code.end()) != typed)) {
             if (automatic) return;
             restoreWindow();
             message(L"请输入安卓端显示的 12 位配对码，可以包含空格。");
@@ -453,25 +494,32 @@ void toggle(bool automatic = false) {
             return;
         }
         // Starting again with an already verified pairing also works while the tablet is offline.
-        if (!automatic && autoConnect && checked(rememberBox) && code == loadCode(preferences))
+        if (!pairFirst && !automatic && autoConnect && checked(rememberBox) && code == loadCode(preferences))
             automatic = true;
     }
     peak = 0;
     cancel = false;
     testTone = false;
     running = true;
+    upgraded = false;
+    pairing = pairFirst;
     watching = automatic;
     update();
-    message(L"正在连接接收设备…");
-    worker = std::thread(transfer, address, code, device, audioChoice(), automatic, checked(idleBox));
+    message(pairFirst ? L"正在请求配对，请在平板上核对数字…" : L"正在连接接收设备…");
+    worker = std::thread(transfer, address, code, device, audioChoice(), automatic, checked(idleBox), pairFirst);
 }
 void sendingStatus() {
-    if (sleeping) {
+    if (bluetooth || upgraded) {
+        wstring mode = upgraded ? L"已通过蓝牙完成配对，自动切换至局域网低延迟模式" :
+                                  L"局域网不可达，已自动降级为蓝牙直连 Opus 128 kbps";
+        message(mode + (sleeping ? L"\n已连接 · 电脑静音中（已释放耳机）" :
+            audioChoice().mode == AudioMode::Mute ? L"\n正在发送 · 已尝试静音电脑" : L"\n正在发送"));
+    } else if (sleeping) {
         message(L"已连接 · 电脑静音中（已释放耳机）");
     } else if (audioChoice().mode == AudioMode::Mute) {
         message(L"正在发送 · 已尝试静音电脑。若耳机无声，建议改用虚拟声卡。");
     } else {
-        wstring transport = bluetooth ? L"蓝牙 Opus 128 kbps" : L"局域网 PCM 16 位 · 加密传输";
+        wstring transport = L"局域网 PCM 16 位 · 加密传输";
         message(L"正在发送 · " + transport +
             (audioChoice().mode == AudioMode::Virtual ? L" · 已接管虚拟声卡" : L" · 电脑同时出声"));
     }
@@ -483,32 +531,35 @@ void createControls() {
     large = font(20, FW_NORMAL);
     lan = button(LAN, L"局域网  ·  低延迟", 28, 110, 278, 42);
     bt = button(BT, L"蓝牙直连", 314, 110, 278, 42);
-    ipLabel = control(L"STATIC", L"安卓设备的本机地址（可留空自动发现）", SS_LEFT, 30, 164, 560, 23);
-    ip = control(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, 29, 190, 562, 35, 106, large, WS_EX_CLIENTEDGE);
+    ipLabel = control(L"STATIC", L"平板地址（可留空搜索）", SS_LEFT, 30, 164, 410, 23);
+    ip = control(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, 29, 190, 320, 35, 106, large, WS_EX_CLIENTEDGE);
+    search = button(SEARCH, L"搜索配对", 358, 189, 112, 37);
+    request = button(REQUEST, L"请求配对", 478, 189, 113, 37);
     wchar_t lastIp[INET_ADDRSTRLEN]{};
     DWORD bytes = sizeof(lastIp);
     if (RegGetValueW(HKEY_CURRENT_USER, preferences, L"LastIp", RRF_RT_REG_SZ,
                      nullptr, lastIp, &bytes) == ERROR_SUCCESS)
         SetWindowTextW(ip, lastIp);
-    passwordLabel = control(L"STATIC", L"配对码", SS_LEFT, 30, 234, 365, 23);
+    passwordLabel = control(L"STATIC", L"手动配对码（备用）", SS_LEFT, 30, 234, 365, 23);
     password = control(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL | ES_UPPERCASE,
                        29, 260, 562, 35, 107, large, WS_EX_CLIENTEDGE);
     rememberBox = control(L"BUTTON", L"记住配对码", BS_AUTOCHECKBOX | WS_TABSTOP,
-                          466, 229, 125, 29, REMEMBER);
+                          466, 159, 125, 29, REMEMBER);
     setChecked(rememberBox, readFlag(L"RememberCode"));
     if (checked(rememberBox)) {
         auto code = loadCode(preferences);
         SetWindowTextW(password, wstring(code.begin(), code.end()).c_str());
+        if (!code.empty()) SetWindowTextW(passwordLabel, L"已配对 · 已保存配对码");
     }
     for (HWND input : {ip, password}) {
         SendMessage(input, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(px(8),px(8)));
         SendMessage(input, EM_SETLIMITTEXT, 40, 0);
     }
-    btLabel = control(L"STATIC", L"已配对的安卓设备", SS_LEFT, 30, 164, 560, 23);
+    btLabel = control(L"STATIC", L"已配对的安卓设备", SS_LEFT, 30, 164, 410, 23);
     paired = control(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
                      29, 193, 470, 200, 108, bold);
     refresh = button(REFRESH, L"刷新", 505, 187, 87, 38);
-    btTip = control(L"STATIC", L"请先在系统设置中完成蓝牙配对。\n蓝牙直连使用 Opus，耳机也走蓝牙时建议使用局域网。",
+    btTip = control(L"STATIC", L"请先在系统设置中完成蓝牙配对。声桥会通过蓝牙交换局域网连接信息，\n优先切至低延迟局域网，网络不通时自动降级为蓝牙直连 Opus。",
                     SS_LEFT, 30, 241, 561, 56);
     control(L"STATIC", L"电脑音频输出", SS_LEFT, 30, 309, 560, 23);
     audioOutput = control(L"COMBOBOX", L"", CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS |
@@ -583,6 +634,12 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         switch (LOWORD(wp)) {
         case LAN: if (!running) switchMode(false); break;
         case BT: if (!running) switchMode(true); break;
+        case SEARCH: if (!running && !bluetooth) searchLan(); break;
+        case REQUEST: if (!running && !bluetooth) toggle(false, true); break;
+        case 107:
+            if (passwordLabel && !running && HIWORD(wp) == EN_CHANGE)
+                SetWindowTextW(passwordLabel, L"手动配对码（备用）");
+            break;
         case REFRESH: if (!running) refreshDevices(); break;
         case AUDIO_OUTPUT:
             if (!running && HIWORD(wp) == CBN_SELCHANGE) outputChanged(true);
@@ -599,6 +656,7 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 setChecked(rememberBox, true);
                 message(L"清除配对失败，请检查系统权限。");
             } else if (saveFlag(L"RememberCode", rememberBox) && !checked(rememberBox)) {
+                SetWindowTextW(passwordLabel, L"手动配对码（备用）");
                 if (!running) message(L"已清除保存的配对码。");
             }
             break;
@@ -622,23 +680,68 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (!cancel) message(L"等待接收端上线 · 正在自动发现。点「停止发送」可取消并重新配对。");
         return 0;
-    case PAIRED: {
-        std::unique_ptr<wstring> address((wstring*)lp);
-        SetWindowTextW(ip, address->c_str());
-        RegSetKeyValueW(HKEY_CURRENT_USER, preferences, L"LastIp", REG_SZ, address->c_str(),
-                        DWORD((address->size() + 1) * sizeof(wchar_t)));
-        if (checked(rememberBox)) {
-            auto typed = entry(password);
-            if (!saveCode(preferences, std::string(typed.begin(), typed.end()))) {
-                setChecked(rememberBox, false);
-                message(L"无法加密保存配对码，本次仍可连接。");
-            }
+    case TABLETS: {
+        std::unique_ptr<std::vector<Tablet>> found((std::vector<Tablet>*)lp);
+        worker.join();
+        running = pairing = false;
+        update();
+        if (closing) { DestroyWindow(hwnd); return 0; }
+        if (cancel || !IsWindowVisible(hwnd)) { message(L"已取消搜索。"); return 0; }
+        if (found->empty()) {
+            message(L"未搜到平板，请检查平板是否已开始接收，或填写平板地址后点「请求配对」。");
+            return 0;
+        }
+        HMENU menu = CreatePopupMenu();
+        if (!menu) return 0;
+        for (size_t i = 0; i < found->size(); ++i) {
+            auto name = found->at(i).name;
+            std::replace(name.begin(), name.end(), L'&', L'＆');
+            auto label = name + L"  ·  " + found->at(i).address;
+            AppendMenuW(menu, MF_STRING, i + 1, label.c_str());
+        }
+        RECT r;
+        GetWindowRect(ip, &r);
+        message(L"选择平板即可请求配对。");
+        UINT choice = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY, r.left, r.bottom, hwnd, nullptr);
+        DestroyMenu(menu);
+        if (choice && choice <= found->size() && !running && !closing && !bluetooth) {
+            SetWindowTextW(ip, found->at(choice - 1).address.c_str());
+            toggle(false, true);
         }
         return 0;
     }
+    case SHOW_SAS:
+        if (!cancel) {
+            SendMessageW(status, WM_SETFONT, (WPARAM)large, TRUE);
+            message(wstring(L"核对码  ") + (PCWSTR)lp + L"   ·   两端数字一致时，请在平板确认配对");
+        }
+        return 0;
+    case PAIRED: {
+        if (cancel) return 0;
+        SendMessageW(status, WM_SETFONT, (WPARAM)regular, TRUE);
+        const auto& address = *reinterpret_cast<const wstring*>(wp);
+        const auto& code = *reinterpret_cast<const std::string*>(lp);
+        SetWindowTextW(ip, address.c_str());
+        SetWindowTextW(password, wstring(code.begin(), code.end()).c_str());
+        if (!bluetooth || checked(rememberBox))
+            RegSetKeyValueW(HKEY_CURRENT_USER, preferences, L"LastIp", REG_SZ, address.c_str(),
+                            DWORD((address.size() + 1) * sizeof(wchar_t)));
+        bool saved = checked(rememberBox) && saveCode(preferences, code);
+        SetWindowTextW(passwordLabel, saved ? L"已配对 · 已保存配对码" : L"已配对 · 仅本次使用");
+        if (checked(rememberBox) && !saved) {
+            setChecked(rememberBox, false);
+            message(L"无法加密保存配对码，本次仍可连接。");
+        } else if (pairing) message(L"配对成功，正在连接…");
+        return 0;
+    }
+    case UPGRADED:
+        upgraded = true;
+        switchMode(false);
+        message(L"已通过蓝牙完成配对，自动切换至局域网低延迟模式。");
+        return 0;
     case READY:
         if (!cancel) {
-            watching = sleeping = false;
+            pairing = watching = sleeping = false;
             streaming = true;
             update();
             if (AudioMode(wp) == AudioMode::Virtual) outputChanged(true);
@@ -663,7 +766,8 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         std::unique_ptr<wstring> result((wstring*)lp);
         worker.join();
         KillTimer(hwnd, 1);
-        running = streaming = watching = sleeping = false;
+        running = streaming = watching = sleeping = pairing = false;
+        SendMessageW(status, WM_SETFONT, (WPARAM)regular, TRUE);
         update();
         message(*result);
         if (closing) DestroyWindow(hwnd);

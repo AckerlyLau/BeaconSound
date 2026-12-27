@@ -1,5 +1,6 @@
 #include "capture.hpp"
 #include "pairing.hpp"
+#include "lan_pairing.hpp"
 #include <cassert>
 #include <cstdio>
 #include <thread>
@@ -162,35 +163,129 @@ static void testConversion() {
     assert(count == 200);
 }
 
+// Exercise the real byte-stream negotiation on a local TCP connection, including the
+// two-second UDP probe. --wifi uses an actual JCA receiver for the successful PLAY.
+static std::unique_ptr<LanSender> testOffer(const std::string& offered, char expected, bool reachable) {
+    Socket server, pc, tablet;
+    server.handle = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int size = sizeof(addr);
+    assert(!bind(server.handle, (sockaddr*)&addr, size) && !listen(server.handle, 1));
+    assert(!getsockname(server.handle, (sockaddr*)&addr, &size));
+    pc.handle = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    assert(!connect(pc.handle, (sockaddr*)&addr, size));
+    tablet.handle = accept(server.handle, nullptr, nullptr);
+    assert(tablet.handle != INVALID_SOCKET);
+    std::atomic_bool cancel(false);
+    std::thread peer([&] {
+        char hello[4];
+        tablet.readExact(hello, 4, GetTickCount64() + 3000, cancel);
+        assert(!memcmp(hello, "PEA2", 4));
+        if (!expected) {
+            tablet.write("OK01", 4);
+            return;
+        }
+        tablet.write("OK", 2);
+        Sleep(20);
+        tablet.write("02", 2);
+        if (offered.empty()) {
+            const BYTE empty[4]{};
+            tablet.write(empty, 4);
+        } else {
+            const BYTE len = 9, tail[3]{BYTE(reachable ? 42868 >> 8 : 0), BYTE(reachable ? 42868 & 255 : 1), 12};
+            tablet.write(&len, 1);
+            tablet.write("127.0.0.1", 9);
+            tablet.write(tail, 3);
+            tablet.write(offered.data(), 12);
+        }
+        char mode;
+        tablet.readExact(&mode, 1, GetTickCount64() + 4800, cancel);
+        assert(mode == expected);
+        if (mode == 'B') {
+            BYTE idle[2], length[2], payload[1275];
+            auto until = GetTickCount64() + 1500;
+            tablet.readExact(idle, 2, until, cancel);
+            assert(!idle[0] && !idle[1]);
+            tablet.readExact(length, 2, until, cancel);
+            int size = (length[0] << 8) | length[1];
+            assert(size > 0 && size <= 1275);
+            tablet.readExact(payload, size, until, cancel);
+            int error;
+            auto decoder = opus_decoder_create(48000, 2, &error);
+            short pcm[1920];
+            assert(decoder && opus_decode(decoder, payload, size, pcm, 960, 0) == 960);
+            assert(*std::max_element(pcm, pcm + 1920) > 500);
+            opus_decoder_destroy(decoder);
+        }
+    });
+    bool saved = false, legacy = false;
+    auto start = Clock::now();
+    auto result = BluetoothSender::negotiate(pc, cancel, [&](const wstring& ip, const std::string& code) {
+        assert(ip == L"127.0.0.1" && code == offered);
+        saved = true;
+    }, legacy);
+    assert(Clock::now() - start < 2500ms);
+    assert(!legacy && saved == !offered.empty() && bool(result) == (expected == 'W'));
+    if (expected == 'B') {
+        BluetoothSender bt(pc);
+        bt.idle();
+        for (int i = 0; i < 4; ++i) {
+            Frame frame;
+            tone(frame, i);
+            bt.push(frame);
+        }
+    }
+    peer.join();
+    return result;
+}
+
 int main(int argc, char** argv) {
+    WSADATA data;
+    if (WSAStartup(MAKEWORD(2, 2), &data)) return 1;
     testConversion();
     testVirtualAudioNames();
     if (argc == 1 || (argc == 2 && !std::strcmp(argv[1], "--self-test"))) {
         testPairing();
         testSilence();
         testAudioRecovery();
-        std::puts("OK: HMAC, DPAPI, idle, conversion, virtual device matching, HKCU rollback and recovery");
+        testOffer({}, 0, false);
+        testOffer({}, 'B', false);
+        testOffer("ABCDEFGHJKLM", 'B', false);
+        WSACleanup();
+        std::puts("OK: PEA2/OK01, missing/unreachable LAN -> B + Opus, HMAC, DPAPI, idle, conversion, virtual device matching, HKCU rollback and recovery");
         return 0;
     }
     if (argc != 3) return 1;
-    WSADATA data;
-    if (WSAStartup(MAKEWORD(2, 2), &data)) return 1;
     int result = 0;
     try {
         std::atomic_bool cancel(false);
-        LanSender sender;
-        std::string addr(argv[1]);
-        sender.open(std::wstring(addr.begin(), addr.end()), argv[2], cancel);
+        auto sender = std::make_unique<LanSender>();
+        std::string addr(argv[1]), code(argv[2]);
+        if (addr == "--pair") {
+            const auto tablets = searchTablets(cancel, {htonl(INADDR_LOOPBACK)});
+            assert(tablets.size() == 1 && tablets[0].name == L"PadEar Test" && tablets[0].address == L"127.0.0.1");
+            addr = argv[2]; // Exercise the manually addressed pairing path too.
+            code = PairExchange().request(wstring(addr.begin(), addr.end()), cancel, [](const wstring& digits) {
+                std::printf("SAS %ls\n", digits.c_str());
+                std::fflush(stdout);
+            });
+            char expected[13]{};
+            assert(std::scanf("%12s", expected) == 1 && code == expected);
+        }
+        if (addr == "--wifi") sender = testOffer(code, 'W', true);
+        else sender->open(wstring(addr.begin(), addr.end()), code, cancel);
         auto next = Clock::now();
         for (int i = 0; i < 800; i++) {
-            if (i == 0 || i == 400) sender.idle();
+            if (i == 0 || i == 400) sender->idle();
             Frame f;
             tone(f, i % 200);
-            sender.push(f);
+            sender->push(f);
             next += 5ms;
             std::this_thread::sleep_until(next);
         }
-        sender.finish();
+        sender->finish();
         std::puts("OK");
     } catch (const wstring& error) {
         std::fwprintf(stderr, L"%ls\n", error.c_str());

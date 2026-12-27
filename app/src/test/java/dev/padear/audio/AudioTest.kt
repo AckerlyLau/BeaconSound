@@ -15,7 +15,7 @@ class AudioTest {
         ) {
             override fun read(b: ByteArray, off: Int, len: Int): Int = super.read(b, off, minOf(1, len))
         })
-        Stream.readHello(input)
+        assertFalse(Stream.readHello(input))
         assertArrayEquals(ByteArray(0), Stream.readPacket(input))
         assertArrayEquals(byteArrayOf(1, 2, 3), Stream.readPacket(input))
         assertThrows(IOException::class.java) { Stream.readPacket(input) }
@@ -23,6 +23,25 @@ class AudioTest {
             assertThrows(IOException::class.java) { Stream.readPacket(DataInputStream(bytes.inputStream())) }
         }
         assertThrows(IOException::class.java) { Stream.readHello(DataInputStream("PEA0".byteInputStream())) }
+    }
+
+    @Test fun smartBluetoothOffersOnlyCompleteCredentialsAndKeepsOpusFraming() {
+        val code = "ABCDEFGHJKLM"
+        val ip = "10.29.9.8"
+        val wifi = DataInputStream("PEA2W".byteInputStream())
+        assertTrue(Stream.readHello(wifi))
+        assertArrayEquals("OK02".toByteArray() + byteArrayOf(9) + ip.toByteArray() +
+            byteArrayOf(0xa7.toByte(), 0x74, 12) + code.toByteArray(), Stream.offer(ip, 42868, code))
+        assertTrue(Stream.chooseWifi(wifi))
+        val offline = "OK02".toByteArray() + ByteArray(4)
+        assertArrayEquals(offline, Stream.offer("", 42868, code))
+        assertArrayEquals(offline, Stream.offer(ip, 0, code))
+        val bt = DataInputStream(("PEA2B".toByteArray() + byteArrayOf(0, 0, 0, 2, 9, 8)).inputStream())
+        assertTrue(Stream.readHello(bt))
+        assertFalse(Stream.chooseWifi(bt))
+        assertArrayEquals(ByteArray(0), Stream.readPacket(bt))
+        assertArrayEquals(byteArrayOf(9, 8), Stream.readPacket(bt))
+        assertThrows(IOException::class.java) { Stream.chooseWifi(DataInputStream("X".byteInputStream())) }
     }
 
     @Test fun opusMetadataAndPcmMeter() {

@@ -118,7 +118,7 @@ private fun Monitor(
                     ConnectionField(status.address.ifBlank { "等待局域网" })
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("配对码", Modifier.weight(1f), color = Color(0xffbed6d5), fontSize = 13.sp)
+                    Text("手动配对码", Modifier.weight(1f), color = Color(0xffbed6d5), fontSize = 13.sp)
                     TextButton(onClick = reset) { Text("重置", color = Mint) }
                 }
                 ConnectionField(status.code.chunked(4).joinToString(" "))
@@ -139,9 +139,9 @@ private fun Monitor(
             status.message.isNotEmpty() -> status.message
             playing && bluetooth -> "Opus  ·  48 kHz  ·  立体声"
             playing -> "PCM  ·  48 kHz  ·  立体声  ·  " + if (stable) "稳定" else "低延迟"
-            waiting && bluetooth -> "在 ${status.peer} 上打开 PadEar，选择本机"
-            waiting -> "在电脑输入配对码，已配对的电脑可自动连接"
-            bluetooth -> "先在蓝牙设置中与 Windows 电脑配对"
+            waiting && bluetooth -> "在 ${status.peer} 上选择本机，优先局域网，不通时用蓝牙"
+            waiting -> "可在电脑端直接搜索配对，或手动输入配对码"
+            bluetooth -> "与电脑蓝牙配对后，优先用局域网，不通时自动用蓝牙"
             else -> "请将两台设备连入同一局域网"
         }
         Text(hint, color = if (status.message.isEmpty() || waiting) Color(0xffbed6d5) else Color(0xffffd5a7),
@@ -308,5 +308,26 @@ internal fun BackgroundDialog(
             }
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("完成") } },
+    )
+}
+
+@Composable
+internal fun PairDialog(request: PairRequest, onDecision: (Boolean) -> Unit) {
+    AlertDialog(
+        onDismissRequest = { onDecision(false) },
+        containerColor = Color.White,
+        title = { Text("确认电脑配对") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally) {
+                Text("${request.name}（${request.ip}）请求连接本机", color = Ink, lineHeight = 22.sp)
+                Text("核对码", color = Muted, modifier = Modifier.padding(top = 20.dp))
+                Text(request.sas, fontSize = 40.sp, lineHeight = 52.sp, fontFamily = FontFamily.Monospace,
+                    letterSpacing = 5.sp, fontWeight = FontWeight.Bold, color = Teal)
+                Text("请核对电脑上的 4 位数字。仅在本人发起请求且数字一致时允许，配对后这台电脑可自动连接。",
+                    color = Muted, lineHeight = 21.sp, modifier = Modifier.padding(top = 12.dp))
+            }
+        },
+        dismissButton = { TextButton(onClick = { onDecision(false) }) { Text("拒绝") } },
+        confirmButton = { Button(onClick = { onDecision(true) }) { Text("允许并记住") } },
     )
 }

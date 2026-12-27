@@ -23,6 +23,11 @@ internal class Prefs(context: Context) {
 
     fun pairingCode(): String = data.getString("pairing_code", null) ?: resetCode()
 
+    fun remember(code: String) = data.edit {
+        putBoolean("remember_code", true)
+        putString("pairing_code", code)
+    }
+
     fun resetCode(): String = newPairingCode().also { code ->
         if (rememberCode) data.edit { putString("pairing_code", code) }
     }
