@@ -1,0 +1,295 @@
+name: BeaconSound CI & Release
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release Tag（留空自动生成 v<version>-YYYYMMDD-HHMM）'
+        required: false
+        default: ''
+      version_name:
+        description: '版本号 versionName（留空默认 1.0.1）'
+        required: false
+        default: '1.0.1'
+      prerelease:
+        description: '标记为 Pre-release'
+        required: false
+        type: boolean
+        default: false
+      publish_release:
+        description: '构建完成后发布 GitHub Release（需已配置签名 Secrets）'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Locate Android SDK
+        id: sdk
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f -print -quit)"
+          fi
+          echo "root=$SDK_ROOT" >> "$GITHUB_OUTPUT"
+          echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
+
+      - name: Cache Android SDK 37.1 & Build-Tools 37.0.0
+        id: sdk-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ steps.sdk.outputs.root }}/platforms/android-37.1
+            ${{ steps.sdk.outputs.root }}/build-tools/37.0.0
+          key: ${{ runner.os }}-${{ runner.arch }}-android-37.1-build-tools-37.0.0
+
+      - name: Accept Android SDK licenses
+        run: |
+          set +o pipefail
+          yes | "$SDKMANAGER" --licenses >/dev/null
+
+      - name: Install Android SDK 37.1 & Build-Tools 37.0.0
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        run: |
+          "$SDKMANAGER" --install "platforms;android-37.1" "build-tools;37.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install MinGW-w64 cross-compiler
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            g++-mingw-w64-x86-64-posix \
+            binutils-mingw-w64-x86-64 \
+            make \
+            zip
+
+      - name: Cache libopus 1.6.1 (Windows x64)
+        uses: actions/cache@v4
+        with:
+          path: windows/build/opus-1.6.1
+          key: ${{ runner.os }}-${{ runner.arch }}-opus-1.6.1-mingw-x64-v1
+
+      - name: Resolve build & release metadata
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag_name }}
+          INPUT_VER: ${{ inputs.version_name }}
+          INPUT_PRE: ${{ inputs.prerelease }}
+          INPUT_PUB: ${{ inputs.publish_release }}
+        run: |
+          set -euo pipefail
+          SHOULD_RELEASE="false"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            TAG_NAME="${GITHUB_REF_NAME}"
+            VERSION_NAME="${TAG_NAME#v}"
+            IS_PRERELEASE="false"
+            SHOULD_RELEASE="true"
+          elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            STAMP="$(TZ=Asia/Shanghai date +%Y%m%d-%H%M)"
+            VERSION_NAME="${INPUT_VER:-1.0.1}"
+            TAG_NAME="${INPUT_TAG:-v${VERSION_NAME}-${STAMP}}"
+            IS_PRERELEASE="${INPUT_PRE:-false}"
+            if [[ "${INPUT_PUB:-true}" == "true" ]]; then
+              SHOULD_RELEASE="true"
+            fi
+          else
+            SHORT_SHA="${GITHUB_SHA:0:7}"
+            VERSION_NAME="1.0.0-ci.${GITHUB_RUN_NUMBER}.${SHORT_SHA}"
+            TAG_NAME="ci-${GITHUB_RUN_NUMBER}-${SHORT_SHA}"
+            IS_PRERELEASE="true"
+          fi
+          [[ "$TAG_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$VERSION_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]]
+          [[ "$GITHUB_RUN_NUMBER" =~ ^[1-9][0-9]{0,7}$ && "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]?$ ]]
+          VERSION_CODE=$((10000 + GITHUB_RUN_NUMBER * 100 + GITHUB_RUN_ATTEMPT))
+          (( VERSION_CODE <= 2100000000 ))
+          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "should_release=${SHOULD_RELEASE}" >> "$GITHUB_OUTPUT"
+
+      - name: Run Android lint & unit tests
+        run: |
+          ./gradlew :app:lintDebug :app:testDebugUnitTest --no-daemon
+
+      - name: Upload Android test diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-test-diagnostics-${{ github.run_attempt }}
+          path: |
+            app/build/test-results/
+            app/build/reports/
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Cross-build Windows x64 sender (PadEar.exe)
+        run: |
+          JOBS="$(nproc)" bash windows/build.sh
+          test -f dist/PadEar.exe
+          test -f windows/build/probe.exe
+          x86_64-w64-mingw32-objdump -p dist/PadEar.exe | grep 'DLL Name'
+
+      - name: Prepare Android release signing keystore
+        id: sign
+        env:
+          SHOULD_RELEASE: ${{ steps.meta.outputs.should_release }}
+          SIGN_KEYSTORE_BASE64: ${{ secrets.SIGN_KEYSTORE_BASE64 }}
+          SIGN_STORE_PASSWORD: ${{ secrets.SIGN_STORE_PASSWORD }}
+          SIGN_KEY_ALIAS: ${{ secrets.SIGN_KEY_ALIAS }}
+          SIGN_KEY_PASSWORD: ${{ secrets.SIGN_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$SIGN_KEYSTORE_BASE64" || -z "$SIGN_STORE_PASSWORD" || -z "$SIGN_KEY_ALIAS" || -z "$SIGN_KEY_PASSWORD" ]]; then
+            if [[ "$SHOULD_RELEASE" == "true" ]]; then
+              echo "::error::发布 Release 需要完整配置 4 个签名 Secrets：SIGN_KEYSTORE_BASE64、SIGN_STORE_PASSWORD、SIGN_KEY_ALIAS、SIGN_KEY_PASSWORD。"
+              exit 1
+            fi
+            echo "signed_with=debug-fallback-ci-only" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          umask 077
+          STORE="$RUNNER_TEMP/release.keystore"
+          printf '%s' "$SIGN_KEYSTORE_BASE64" | base64 --decode > "$STORE"
+          keytool -exportcert -keystore "$STORE" -storepass:env SIGN_STORE_PASSWORD -alias "$SIGN_KEY_ALIAS" \
+            2>/dev/null | sha256sum | cut -d' ' -f1 > "$RUNNER_TEMP/release-cert.sha256"
+          echo "SIGN_STORE_FILE=$STORE" >> "$GITHUB_ENV"
+          echo "signed_with=custom-release-keystore" >> "$GITHUB_OUTPUT"
+
+      - name: Build Android Release APK
+        env:
+          SIGN_STORE_PASSWORD: ${{ secrets.SIGN_STORE_PASSWORD }}
+          SIGN_KEY_ALIAS: ${{ secrets.SIGN_KEY_ALIAS }}
+          SIGN_KEY_PASSWORD: ${{ secrets.SIGN_KEY_PASSWORD }}
+        run: |
+          ./gradlew :app:assembleRelease \
+            -PversionName="${{ steps.meta.outputs.version_name }}" \
+            -PversionCode="${{ steps.meta.outputs.version_code }}" \
+            --no-daemon
+
+      - name: Verify APK, package release bundle & checksums
+        id: pack
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag_name }}"
+          APK_SRC="$(find app/build/outputs/apk/release -maxdepth 1 -name '*.apk' | head -n 1)"
+          if [[ -z "$APK_SRC" ]]; then
+            echo "::error::Release APK not found!"
+            exit 1
+          fi
+
+          rm -rf dist/release dist/bundle
+          mkdir -p dist/release dist/bundle
+
+          APK_NAME="BeaconSound-${TAG}.apk"
+          EXE_NAME="BeaconSound-${TAG}-win-x64.exe"
+          ZIP_NAME="BeaconSound-${TAG}.zip"
+
+          cp "$APK_SRC" "dist/release/${APK_NAME}"
+          cp dist/PadEar.exe "dist/release/${EXE_NAME}"
+
+          bash .github/workflows/verify-apk-pages.sh "dist/release/${APK_NAME}"
+
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          REPORT="$("$SDK_ROOT/build-tools/37.0.0/apksigner" verify --verbose --print-certs "dist/release/${APK_NAME}")"
+          echo "$REPORT"
+          if [[ "${{ steps.sign.outputs.signed_with }}" == "custom-release-keystore" ]]; then
+            apk_signer_matches() {
+              awk -v expected="$1" '
+                /^Number of signers:/ { counts++; if ($0 != "Number of signers: 1") invalid = 1 }
+                /^Signer #/ && !/^Signer #1 / { invalid = 1 }
+                tolower($0) ~ /android[[:space:]]+debug/ { invalid = 1 }
+                /certificate SHA-256 digest:/ {
+                  certs++
+                  if ($0 !~ /^(Signer #1|V3[.][01] Signer:) certificate SHA-256 digest: [[:xdigit:]]+$/ ||
+                      length($NF) != 64 || ("x" tolower($NF)) != ("x" expected)) invalid = 1
+                }
+                END { exit (invalid || counts != 1 || certs != 1) }
+              '
+            }
+            if ! apk_signer_matches "$(<"$RUNNER_TEMP/release-cert.sha256")" <<<"$REPORT"; then
+              echo "::error::Unexpected APK signing identity."
+              exit 1
+            fi
+          fi
+
+          # Assemble all-in-one user zip
+          cp "dist/release/${APK_NAME}" dist/bundle/PadEar.apk
+          cp "dist/release/${EXE_NAME}" dist/bundle/PadEar.exe
+          cp windows/Opus-LICENSE.txt dist/bundle/Opus-LICENSE.txt
+          if [[ -f docs/使用说明.txt ]]; then
+            cp docs/使用说明.txt dist/bundle/使用说明.txt
+          fi
+          (cd dist/bundle && sha256sum PadEar.apk PadEar.exe Opus-LICENSE.txt $(test -f 使用说明.txt && echo 使用说明.txt) > SHA256SUMS.txt)
+          (cd dist/bundle && zip -9 -q "../release/${ZIP_NAME}" *)
+          (cd dist/release && sha256sum "${APK_NAME}" "${EXE_NAME}" "${ZIP_NAME}" > SHA256SUMS.txt)
+          cat dist/release/SHA256SUMS.txt
+
+      - name: Clean temporary keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.keystore" "$RUNNER_TEMP/release-cert.sha256"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: BeaconSound-${{ steps.meta.outputs.tag_name }}
+          path: dist/release/*
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.should_release == 'true' && steps.sign.outputs.signed_with == 'custom-release-keystore'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag_name }}
+          name: BeaconSound ${{ steps.meta.outputs.tag_name }}
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          body: |
+            ## 声桥 BeaconSound / PadEar ${{ steps.meta.outputs.tag_name }}
+
+            Windows 10/11（x64）系统音频 → 局域网（低延迟 AES-GCM 加密 PCM）或蓝牙直连（Opus）→ Android 8.0+ 平板/手机 → 蓝牙耳机/音箱/有线耳机。
+
+            ### 下载说明
+            - **`BeaconSound-${{ steps.meta.outputs.tag_name }}.zip`**（推荐）：含安卓端 `PadEar.apk`、电脑端 `PadEar.exe`、使用说明与校验和
+            - **`BeaconSound-${{ steps.meta.outputs.tag_name }}.apk`**：安卓端独立安装包（开发者签名，支持覆盖升级）
+            - **`BeaconSound-${{ steps.meta.outputs.tag_name }}-win-x64.exe`**：Windows x64 独立单文件发送端（静态链接 libopus 1.6.1，免装运行库）
+
+            ### 构建信息
+            - Package ID: `dev.padear.audio`
+            - Version: `${{ steps.meta.outputs.version_name }}` (`${{ steps.meta.outputs.version_code }}`)
+            - Min / Target SDK: `26` (Android 8.0) / `37` (Android 17)
+            - Signing: `${{ steps.sign.outputs.signed_with }}`
+          files: |
+            dist/release/*.apk
+            dist/release/*.exe
+            dist/release/*.zip
+            dist/release/SHA256SUMS.txt
