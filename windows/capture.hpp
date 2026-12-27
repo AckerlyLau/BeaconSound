@@ -1,25 +1,11 @@
 #pragma once
-#include "transport.hpp"
-#include <audioclient.h>
-#include <mmdeviceapi.h>
+#include "audio_route.hpp"
 #include <mmreg.h>
-#include <wrl/client.h>
-#include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <vector>
 
-using Microsoft::WRL::ComPtr;
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
-
-inline void checkAudio(HRESULT result, const wchar_t* hint) {
-    if (FAILED(result)) {
-        wchar_t code[24];
-        swprintf(code, 24, L" (0x%08lX)", static_cast<unsigned long>(result));
-        throw wstring(hint) + code;
-    }
-}
 
 // Work in the current endpoint's native mix format, including 44.1 kHz float
 // and multichannel HDMI. Keep fractional position across WASAPI buffers.
@@ -109,15 +95,16 @@ class Loopback {
     ComPtr<IAudioCaptureClient> capture;
     std::unique_ptr<StereoConverter> converter;
 public:
-    Loopback() {
-        ComPtr<IMMDeviceEnumerator> devices;
+    explicit Loopback(const wstring& endpointId = {}) {
+        auto devices = audioDevices();
         ComPtr<IMMDevice> endpoint;
-        checkAudio(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-            IID_PPV_ARGS(&devices)), L"无法打开 Windows 音频服务");
-        checkAudio(devices->GetDefaultAudioEndpoint(eRender, eConsole, &endpoint),
-            L"找不到默认播放设备，请检查 Windows 声音设置");
+        if (endpointId.empty())
+            checkAudio(devices->GetDefaultAudioEndpoint(eRender, eConsole, &endpoint),
+                L"找不到默认播放设备，请检查 Windows 声音设置");
+        else
+            checkAudio(devices->GetDevice(endpointId.c_str(), &endpoint), L"找不到所选播放设备，请刷新列表");
         checkAudio(endpoint->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
-            reinterpret_cast<void**>(client.GetAddressOf())), L"无法打开默认播放设备");
+            reinterpret_cast<void**>(client.GetAddressOf())), L"无法打开播放设备");
         WAVEFORMATEX* raw = nullptr;
         checkAudio(client->GetMixFormat(&raw), L"读取声音格式失败");
         std::unique_ptr<WAVEFORMATEX, decltype(&CoTaskMemFree)> format(raw, CoTaskMemFree);

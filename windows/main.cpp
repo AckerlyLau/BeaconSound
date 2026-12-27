@@ -9,12 +9,16 @@ const UINT taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 const UINT showWindowMessage = RegisterWindowMessageW(L"PadEarShowWindow");
 constexpr int LAN = 101, BT = 102, GO = 103, TEST = 104, REFRESH = 105;
 constexpr int AUTOSTART = 109, CLOSE_TO_TRAY = 110, OPEN = 111, QUIT = 112;
-constexpr wchar_t preferences[] = L"Software\\PadEar";
+constexpr int AUDIO_OUTPUT = 113, AUDIO_REFRESH = 114, AUDIO_GUIDE = 115;
+constexpr int clientWidth = 620;
+constexpr wchar_t headphonesOnly[] = L"（仅耳机出声）";
 constexpr wchar_t runKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr COLORREF navy = RGB(17,45,52), green = RGB(0,103,85), mint = RGB(134,242,201),
     paper = RGB(244,247,246), white = RGB(255,255,255), muted = RGB(76,98,102);
 HWND mainWindow, ip, password, ipLabel, passwordLabel, paired, btLabel, btTip, refresh,
-     go, test, lan, bt, status, startupBox, closeBox;
+     go, test, lan, bt, status, startupBox, closeBox, audioOutput, audioRefresh, audioHint;
+std::vector<AudioEndpoint> virtualDevices;
+HANDLE routeIdle;
 NOTIFYICONDATAW tray{};
 bool trayAdded = false;
 HFONT regular, bold, heading, large;
@@ -129,6 +133,38 @@ void fill(HDC dc, RECT rect, COLORREF color) {
     SetDCBrushColor(dc, color);
     FillRect(dc, &rect, (HBRUSH)GetStockObject(DC_BRUSH));
 }
+void drawOutput(const DRAWITEMSTRUCT& item) {
+    if (item.itemID == UINT(-1)) return;
+    const auto length = SendMessageW(item.hwndItem, CB_GETLBTEXTLEN, item.itemID, 0);
+    if (length <= 0) return;
+    wstring label(length + 1, L'\0');
+    SendMessageW(item.hwndItem, CB_GETLBTEXT, item.itemID, (LPARAM)label.data());
+    HDC dc = item.hDC;
+    RECT r = item.rcItem;
+    const bool selected = item.itemState & ODS_SELECTED;
+    const bool disabled = item.itemState & ODS_DISABLED;
+    const int saved = SaveDC(dc);
+    SelectObject(dc, regular);
+    fill(dc, r, disabled ? paper : selected ? GetSysColor(COLOR_HIGHLIGHT) : white);
+    SetTextColor(dc, disabled ? muted : selected ? GetSysColor(COLOR_HIGHLIGHTTEXT) : navy);
+    SetBkMode(dc, TRANSPARENT);
+    InflateRect(&r, -px(4), 0);
+    const UINT style = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
+    SIZE size{};
+    GetTextExtentPoint32W(dc, label.c_str(), int(length), &size);
+    if (item.itemID < virtualDevices.size() && size.cx > r.right - r.left) {
+        // Keep the mode readable even when the driver supplies a long manufacturer name.
+        GetTextExtentPoint32W(dc, headphonesOnly, lstrlenW(headphonesOnly), &size);
+        RECT suffix = r;
+        r.right -= size.cx;
+        suffix.left = r.right;
+        DrawTextW(dc, headphonesOnly, -1, &suffix, style);
+        label.resize(length - lstrlenW(headphonesOnly));
+    }
+    DrawTextW(dc, label.c_str(), -1, &r, style | DT_END_ELLIPSIS);
+    if (item.itemState & ODS_FOCUS) DrawFocusRect(dc, &item.rcItem);
+    RestoreDC(dc, saved);
+}
 void drawButton(DRAWITEMSTRUCT& item) {
     HDC dc = item.hDC;
     RECT r = item.rcItem;
@@ -171,7 +207,7 @@ void paint() {
     TextOutW(dc, px(30), px(55), info, lstrlenW(info));
     const int bars[] = {5, 13, 22, 10, 6};
     for (int i = 0; i < 5; i++) {
-        int x = 395 + i * 12;
+        int x = clientWidth - 85 + i * 12;
         int amplitude = streaming ? std::max(2, int(bars[i] * std::sqrt(peak.load() / 32768.))) : bars[i];
         fill(dc, {px(x),px(46-amplitude),px(x+5),px(46+amplitude)}, mint);
     }
@@ -210,8 +246,78 @@ void switchMode(bool useBluetooth) {
     else message(L"请在安卓端点「开始接收」，然后填入地址和连接码。");
     InvalidateRect(mainWindow, nullptr, TRUE);
 }
+AudioChoice audioChoice() {
+    auto index = size_t(SendMessageW(audioOutput, CB_GETCURSEL, 0, 0));
+    if (index < virtualDevices.size()) return {AudioMode::Virtual, virtualDevices[index].id};
+    return {index == virtualDevices.size() ? AudioMode::Mute : AudioMode::Mirror, {}};
+}
+void outputChanged(bool save) {
+    const auto choice = audioChoice();
+    const wchar_t* hint = choice.mode == AudioMode::Virtual ?
+        L"发送时自动将 Windows 输出切到所选虚拟声卡，仅耳机出声。\n停止发送、断开连接或退出时自动恢复原输出。" : choice.mode == AudioMode::Mute ?
+        L"发送时尝试静音电脑扬声器，停止后恢复原静音状态。\n部分声卡会同时静音回环音频，耳机无声时可改用虚拟声卡。" :
+        L"采集当前默认播放设备的声音，电脑也会出声。\n点「虚拟声卡」可配置仅耳机出声。";
+    SetWindowTextW(audioHint, hint);
+    if (!save) return;
+    try {
+        if (!choice.targetId.empty()) AudioSettings{}.write(L"AudioEndpointId", choice.targetId);
+        DWORD mode = DWORD(choice.mode);
+        checkAudio(HRESULT_FROM_WIN32(RegSetKeyValueW(HKEY_CURRENT_USER, preferences, L"AudioMode",
+            REG_DWORD, &mode, sizeof(mode))), L"无法保存音频输出偏好");
+    } catch (const wstring& error) { message(error); }
+}
+void refreshOutputs() {
+    SendMessageW(audioOutput, CB_RESETCONTENT, 0, 0);
+    virtualDevices.clear();
+    wstring lastId;
+    try {
+        virtualDevices = virtualOutputs();
+        lastId = AudioSettings{}.read(L"AudioEndpointId");
+    } catch (const wstring& error) { message(error); }
+    DWORD mode = DWORD(AudioMode::Mirror), bytes = sizeof(mode);
+    RegGetValueW(HKEY_CURRENT_USER, preferences, L"AudioMode", RRF_RT_REG_DWORD, nullptr, &mode, &bytes);
+    int selected = virtualDevices.empty() && mode != DWORD(AudioMode::Mute) ? 1 : 0;
+    for (const auto& device : virtualDevices) {
+        auto label = L"接管虚拟声卡 · " + device.name + headphonesOnly;
+        auto item = SendMessageW(audioOutput, CB_ADDSTRING, 0, (LPARAM)label.c_str());
+        if (device.id == lastId) selected = int(item);
+    }
+    SendMessageW(audioOutput, CB_ADDSTRING, 0, (LPARAM)L"默认输出 · 尝试静音电脑（免驱折中）");
+    SendMessageW(audioOutput, CB_ADDSTRING, 0, (LPARAM)L"默认输出 · 电脑与耳机同时出声");
+    SendMessageW(audioOutput, CB_SETCURSEL, selected, 0);
+    outputChanged(false);
+}
+void showAudioGuide() {
+    const TASKDIALOG_BUTTON buttons[] = {
+        {101, L"VB-CABLE\n打开 VB-Audio 官方下载页"},
+        {102, L"Virtual Audio Driver\n打开开源项目的签名驱动发布页"},
+    };
+    TASKDIALOGCONFIG dialog{};
+    dialog.cbSize = sizeof(dialog);
+    dialog.hwndParent = mainWindow;
+    dialog.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_USE_COMMAND_LINKS;
+    dialog.dwCommonButtons = TDCBF_CLOSE_BUTTON;
+    dialog.pszWindowTitle = L"虚拟声卡 · 声桥 PadEar";
+    dialog.pszMainInstruction = virtualDevices.empty() ?
+        L"未检测到可用的虚拟声卡" : L"已检测到虚拟声卡，可在「电脑音频输出」中选择";
+    dialog.pszContent = L"安装一种驱动后，按提示重启，再点「刷新」。发送时声桥会自动切换输出，停止后恢复。\n\n"
+        L"Steam 用户也可选择 Steam Streaming Speakers。若已有虚拟声卡未被识别，可在 Windows 声音设置中把它改名为「声桥 PadEar」。";
+    dialog.cButtons = ARRAYSIZE(buttons);
+    dialog.pButtons = buttons;
+    dialog.nDefaultButton = IDCLOSE;
+    int clicked = 0;
+    if (FAILED(TaskDialogIndirect(&dialog, &clicked, nullptr, nullptr))) {
+        MessageBoxW(mainWindow, dialog.pszContent, dialog.pszMainInstruction, MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    if (clicked != 101 && clicked != 102) return;
+    auto url = clicked == 101 ? L"https://vb-audio.com/Cable/" :
+        L"https://github.com/VirtualDrivers/Virtual-Audio-Driver/releases";
+    if (INT_PTR(ShellExecuteW(mainWindow, L"open", url, nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+        MessageBoxW(mainWindow, url, L"无法打开浏览器，请访问以下网址", MB_OK | MB_ICONINFORMATION);
+}
 void update() {
-    for (HWND h : {ip, password, lan, bt, paired, refresh}) EnableWindow(h, !running);
+    for (HWND h : {ip, password, lan, bt, paired, refresh, audioOutput, audioRefresh}) EnableWindow(h, !running);
     EnableWindow(test, streaming && !cancel);
     EnableWindow(go, !running || !cancel);
     SetWindowTextW(go, !running ? L"开始发送" : cancel ? L"正在停止…" : L"停止发送");
@@ -228,13 +334,13 @@ void requestExit() {
     update();
     message(L"正在关闭连接…");
 }
-void transfer(wstring address, std::string code, BTH_ADDR device) {
+void transfer(wstring address, std::string code, BTH_ADDR device, AudioChoice choice) {
     wstring result;
+    bool restoreFailed = false;
     std::unique_ptr<Sender> sender;
     HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     try {
         checkAudio(com, L"初始化音频服务失败");
-        Loopback source;
         if (device) {
             auto link = std::make_unique<BluetoothSender>();
             link->open(device, cancel);
@@ -247,17 +353,24 @@ void transfer(wstring address, std::string code, BTH_ADDR device) {
                             DWORD((address.size() + 1) * sizeof(wchar_t)));
         }
         if (!cancel) {
-            PostMessageW(mainWindow, READY, 0, 0);
-            source.stream(*sender, cancel, testTone, peak);
+            WindowsAudio audio;
+            AudioTakeoverGuard guard(audio, restoreFailed);
+            Loopback source(guard.activate(choice));
+            if (!cancel) {
+                PostMessageW(mainWindow, READY, WPARAM(choice.mode), 0);
+                source.stream(*sender, cancel, testTone, peak);
+            }
         }
     } catch (const wstring& msg) {
         result = msg;
     } catch (...) {
         result = L"发送失败，请检查音频设备与连接。";
     }
+    SetEvent(routeIdle);
     if (sender) sender->finish();
     if (SUCCEEDED(com)) CoUninitialize();
-    if (cancel || result.empty()) result = L"已停止发送。安卓端仍在等待时，可直接再次发送。";
+    if (restoreFailed) result = L"未能完全恢复电脑输出。请检查 Windows 声音设置，接回原设备后重启声桥重试。";
+    else if (cancel || result.empty()) result = L"已停止发送。安卓端仍在等待时，可直接再次发送。";
     PostMessageW(mainWindow, DONE, 0, (LPARAM)new wstring(result));
 }
 void toggle() {
@@ -296,50 +409,57 @@ void toggle() {
     running = true;
     update();
     message(L"正在连接接收设备…");
-    worker = std::thread(transfer, address, code, device);
+    ResetEvent(routeIdle);
+    worker = std::thread(transfer, address, code, device, audioChoice());
 }
 void createControls() {
     regular = font(15, FW_NORMAL);
     bold = font(16, FW_SEMIBOLD);
     heading = font(26, FW_BOLD);
     large = font(20, FW_NORMAL);
-    lan = button(LAN, L"局域网  ·  低延迟", 28, 116, 209, 42);
-    bt = button(BT, L"蓝牙直连", 243, 116, 209, 42);
-    ipLabel = control(L"STATIC", L"安卓设备的本机地址", SS_LEFT, 30, 179, 420, 23);
-    ip = control(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, 29, 207, 422, 35, 106, large, WS_EX_CLIENTEDGE);
+    lan = button(LAN, L"局域网  ·  低延迟", 28, 110, 278, 42);
+    bt = button(BT, L"蓝牙直连", 314, 110, 278, 42);
+    ipLabel = control(L"STATIC", L"安卓设备的本机地址", SS_LEFT, 30, 164, 560, 23);
+    ip = control(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, 29, 190, 562, 35, 106, large, WS_EX_CLIENTEDGE);
     wchar_t lastIp[INET_ADDRSTRLEN]{};
     DWORD bytes = sizeof(lastIp);
     if (RegGetValueW(HKEY_CURRENT_USER, preferences, L"LastIp", RRF_RT_REG_SZ,
                      nullptr, lastIp, &bytes) == ERROR_SUCCESS)
         SetWindowTextW(ip, lastIp);
-    passwordLabel = control(L"STATIC", L"本次连接码", SS_LEFT, 30, 259, 420, 23);
+    passwordLabel = control(L"STATIC", L"本次连接码", SS_LEFT, 30, 234, 560, 23);
     password = control(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL | ES_UPPERCASE,
-                       29, 287, 422, 35, 107, large, WS_EX_CLIENTEDGE);
+                       29, 260, 562, 35, 107, large, WS_EX_CLIENTEDGE);
     for (HWND input : {ip, password}) {
         SendMessage(input, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(px(8),px(8)));
         SendMessage(input, EM_SETLIMITTEXT, 40, 0);
     }
-    btLabel = control(L"STATIC", L"已配对的安卓设备", SS_LEFT, 30, 179, 420, 23);
+    btLabel = control(L"STATIC", L"已配对的安卓设备", SS_LEFT, 30, 164, 560, 23);
     paired = control(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
-                     29, 210, 330, 200, 108, bold);
-    refresh = button(REFRESH, L"刷新", 365, 204, 87, 38);
+                     29, 193, 470, 200, 108, bold);
+    refresh = button(REFRESH, L"刷新", 505, 187, 87, 38);
     btTip = control(L"STATIC", L"请先在系统设置中完成蓝牙配对。\n蓝牙直连使用 Opus，耳机也走蓝牙时建议使用局域网。",
-                    SS_LEFT, 30, 264, 421, 60);
-    go = button(GO, L"开始发送", 28, 348, 283, 50);
-    test = button(TEST, L"发送测试音", 321, 348, 131, 50);
-    status = control(L"STATIC", L"", SS_LEFT, 30, 420, 421, 54);
+                    SS_LEFT, 30, 241, 561, 56);
+    control(L"STATIC", L"电脑音频输出", SS_LEFT, 30, 309, 560, 23);
+    audioOutput = control(L"COMBOBOX", L"", CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS |
+                          WS_VSCROLL | WS_TABSTOP, 29, 338, 404, 230, AUDIO_OUTPUT);
+    SendMessageW(audioOutput, CB_SETDROPPEDWIDTH, px(620), 0);
+    audioRefresh = button(AUDIO_REFRESH, L"刷新", 441, 336, 55, 36);
+    button(AUDIO_GUIDE, L"虚拟声卡", 504, 336, 88, 36);
+    go = button(GO, L"开始发送", 28, 393, 375, 50);
+    test = button(TEST, L"发送测试音", 413, 393, 179, 50);
+    status = control(L"STATIC", L"", SS_LEFT, 30, 458, 561, 50);
     startupBox = control(L"BUTTON", L"开机自启（后台运行）", BS_AUTOCHECKBOX | WS_TABSTOP,
-                         30, 476, 205, 32, AUTOSTART);
+                         30, 510, 270, 32, AUTOSTART);
     closeBox = control(L"BUTTON", L"关闭时最小化到托盘", BS_AUTOCHECKBOX | WS_TABSTOP,
-                       249, 476, 202, 32, CLOSE_TO_TRAY);
+                       320, 510, 270, 32, CLOSE_TO_TRAY);
     syncStartup();
     DWORD hide = 1, size = sizeof(hide);
     if (RegGetValueW(HKEY_CURRENT_USER, preferences, L"CloseToTray", RRF_RT_REG_DWORD,
                      nullptr, &hide, &size) != ERROR_SUCCESS) hide = 1;
     setChecked(closeBox, hide != 0);
-    control(L"STATIC", L"采集当前默认播放设备的系统声音，电脑也会出声。\n切换 Windows 输出设备后，请停止并重新连接。",
-            SS_LEFT, 30, 527, 421, 56);
+    audioHint = control(L"STATIC", L"", SS_LEFT, 30, 555, 561, 54);
     switchMode(false);
+    refreshOutputs();
     update();
 }
 LRESULT CALLBACK windowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -365,7 +485,16 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == SIZE_MINIMIZED) ShowWindow(hwnd, SW_HIDE);
         return 0;
     case WM_PAINT: paint(); return 0;
-    case WM_DRAWITEM: drawButton(*reinterpret_cast<DRAWITEMSTRUCT*>(lp)); return TRUE;
+    case WM_MEASUREITEM:
+        if (wp == AUDIO_OUTPUT) {
+            reinterpret_cast<MEASUREITEMSTRUCT*>(lp)->itemHeight = px(25);
+            return TRUE;
+        }
+        break;
+    case WM_DRAWITEM:
+        if (wp == AUDIO_OUTPUT) drawOutput(*reinterpret_cast<DRAWITEMSTRUCT*>(lp));
+        else drawButton(*reinterpret_cast<DRAWITEMSTRUCT*>(lp));
+        return TRUE;
     case WM_CTLCOLOREDIT:
         SetTextColor((HDC)wp, navy);
         SetBkColor((HDC)wp, white);
@@ -380,6 +509,11 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case LAN: if (!running) switchMode(false); break;
         case BT: if (!running) switchMode(true); break;
         case REFRESH: if (!running) refreshDevices(); break;
+        case AUDIO_OUTPUT:
+            if (!running && HIWORD(wp) == CBN_SELCHANGE) outputChanged(true);
+            break;
+        case AUDIO_REFRESH: if (!running) refreshOutputs(); break;
+        case AUDIO_GUIDE: showAudioGuide(); break;
         case OPEN: restoreWindow(); break;
         case GO: if (IsWindowEnabled(go)) toggle(); break;
         case AUTOSTART: setStartup(lp ? checked(startupBox) : !checked(startupBox)); break;
@@ -400,13 +534,21 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (!cancel) {
             streaming = true;
             update();
-            message(bluetooth ? L"正在发送  ·  蓝牙 Opus 128 kbps" : L"正在发送  ·  局域网 PCM 16 位  ·  加密传输");
+            // Remember an automatically selected device even if the user never opened the list.
+            if (AudioMode(wp) == AudioMode::Virtual) outputChanged(true);
+            if (AudioMode(wp) == AudioMode::Mute)
+                message(L"正在发送 · 已尝试静音电脑。若耳机无声，建议改用虚拟声卡。");
+            else {
+                wstring transport = bluetooth ? L"蓝牙 Opus 128 kbps" : L"局域网 PCM 16 位 · 加密传输";
+                message(L"正在发送 · " + transport +
+                    (AudioMode(wp) == AudioMode::Virtual ? L" · 已接管虚拟声卡" : L" · 电脑同时出声"));
+            }
             SetTimer(hwnd, 1, 80, nullptr);
         }
         return 0;
     case WM_TIMER: {
         if (wp == 2) { updateTray(); return 0; }
-        RECT meter{px(390), 0, px(452), px(92)};
+        RECT meter{px(clientWidth - 90), 0, px(clientWidth - 28), px(92)};
         InvalidateRect(hwnd, &meter, FALSE);
         return 0;
     }
@@ -426,7 +568,11 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_QUERYENDSESSION: return TRUE;
     case WM_ENDSESSION:
-        if (wp) requestExit();
+        if (wp) {
+            requestExit();
+            // Windows may terminate us immediately after WM_ENDSESSION returns.
+            if (running) WaitForSingleObject(routeIdle, 1200);
+        }
         return 0;
     case WM_DESTROY:
         Shell_NotifyIconW(NIM_DELETE, &tray);
@@ -471,6 +617,14 @@ int WINAPI wWinMain(HINSTANCE module, HINSTANCE, PWSTR, int show) {
     ReleaseDC(nullptr, screen);
     WSADATA data;
     if (WSAStartup(MAKEWORD(2, 2), &data)) return 1;
+    routeIdle = CreateEventW(nullptr, TRUE, TRUE, nullptr);
+    if (!routeIdle) return 1;
+    HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    bool restored = false;
+    try {
+        WindowsAudio audio;
+        restored = restorePending(audio);
+    } catch (const wstring&) { /* The audio service may still be starting at login. */ }
     background = CreateSolidBrush(paper);
     field = CreateSolidBrush(white);
     WNDCLASSW wc{};
@@ -482,11 +636,12 @@ int WINAPI wWinMain(HINSTANCE module, HINSTANCE, PWSTR, int show) {
     wc.hbrBackground = background;
     RegisterClassW(&wc);
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-    RECT rect{0,0,px(480),px(592)};
+    RECT rect{0,0,px(clientWidth),px(618)};
     AdjustWindowRect(&rect, style, FALSE);
     HWND window = CreateWindowW(wc.lpszClassName, L"声桥 PadEar", style, CW_USEDEFAULT, CW_USEDEFAULT,
         rect.right - rect.left, rect.bottom - rect.top, nullptr, nullptr, module, nullptr);
     if (!window) return 1;
+    if (!restored) message(L"无法检查或恢复上次的音频输出，请确认原设备已连接后重启声桥。");
     if (!minimized) {
         ShowWindow(window, show);
         SetFocus(ip);
@@ -500,6 +655,8 @@ int WINAPI wWinMain(HINSTANCE module, HINSTANCE, PWSTR, int show) {
     for (auto f : {regular, bold, heading, large}) DeleteObject(f);
     DeleteObject(background);
     DeleteObject(field);
+    if (SUCCEEDED(com)) CoUninitialize();
+    CloseHandle(routeIdle);
     WSACleanup();
     CloseHandle(instance);
     return 0;
