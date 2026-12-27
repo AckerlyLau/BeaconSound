@@ -5,6 +5,7 @@
 namespace {
 constexpr UINT READY = WM_APP + 1, DONE = WM_APP + 2;
 constexpr int LAN = 101, BT = 102, GO = 103, TEST = 104, REFRESH = 105;
+constexpr wchar_t preferences[] = L"Software\\PadEar";
 constexpr COLORREF navy = RGB(17,45,52), green = RGB(0,103,85), mint = RGB(134,242,201),
     paper = RGB(244,247,246), white = RGB(255,255,255), muted = RGB(76,98,102);
 HWND mainWindow, ip, password, ipLabel, passwordLabel, paired, btLabel, btTip, refresh,
@@ -37,6 +38,7 @@ void message(const wstring& text) { SetWindowTextW(status, text.c_str()); }
 wstring entry(HWND input) {
     wchar_t text[128] = {};
     GetWindowTextW(input, text, 128);
+    if (input == ip) return text;
     wstring result;
     for (wchar_t c : wstring(text)) if (!iswspace(c) && c != L'-') result += wchar_t(towupper(c));
     return result;
@@ -135,11 +137,11 @@ void update() {
 }
 void transfer(wstring address, std::string code, BTH_ADDR device) {
     wstring result;
+    std::unique_ptr<Sender> sender;
     HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     try {
         checkAudio(com, L"初始化音频服务失败");
         Loopback source;
-        std::unique_ptr<Sender> sender;
         if (device) {
             auto link = std::make_unique<BluetoothSender>();
             link->open(device, cancel);
@@ -148,17 +150,19 @@ void transfer(wstring address, std::string code, BTH_ADDR device) {
             auto link = std::make_unique<LanSender>();
             link->open(address, code, cancel);
             sender = std::move(link);
+            RegSetKeyValueW(HKEY_CURRENT_USER, preferences, L"LastIp", REG_SZ, address.c_str(),
+                            DWORD((address.size() + 1) * sizeof(wchar_t)));
         }
         if (!cancel) {
             PostMessageW(mainWindow, READY, 0, 0);
             source.stream(*sender, cancel, testTone, peak);
         }
-        sender->finish();
     } catch (const wstring& msg) {
         result = msg;
     } catch (...) {
         result = L"发送失败，请检查音频设备与连接。";
     }
+    if (sender) sender->finish();
     if (SUCCEEDED(com)) CoUninitialize();
     if (cancel || result.empty()) result = L"已停止发送。重新连接时，请使用新的连接码。";
     PostMessageW(mainWindow, DONE, 0, (LPARAM)new wstring(result));
@@ -177,6 +181,12 @@ void toggle() {
         if (index == CB_ERR) { message(L"请先选择蓝牙接收设备。"); return; }
         device = SendMessage(paired, CB_GETITEMDATA, index, 0);
     } else {
+        IN_ADDR parsed{};
+        if (InetPtonW(AF_INET, address.c_str(), &parsed) != 1) {
+            message(L"请填写安卓端显示的 IPv4 地址。");
+            SetFocus(ip);
+            return;
+        }
         auto typed = entry(password);
         if (typed.size() != 12 || typed.find_first_not_of(L"ABCDEFGHJKLMNPQRSTUVWXYZ23456789") != wstring::npos) {
             message(L"请输入安卓端显示的 12 位连接码，可以包含空格。");
@@ -202,6 +212,11 @@ void createControls() {
     bt = button(BT, L"蓝牙直连", 243, 116, 209, 42);
     ipLabel = control(L"STATIC", L"安卓设备的本机地址", SS_LEFT, 30, 179, 420, 23);
     ip = control(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, 29, 207, 422, 35, 106, large, WS_EX_CLIENTEDGE);
+    wchar_t lastIp[INET_ADDRSTRLEN]{};
+    DWORD bytes = sizeof(lastIp);
+    if (RegGetValueW(HKEY_CURRENT_USER, preferences, L"LastIp", RRF_RT_REG_SZ,
+                     nullptr, lastIp, &bytes) == ERROR_SUCCESS)
+        SetWindowTextW(ip, lastIp);
     passwordLabel = control(L"STATIC", L"本次连接码", SS_LEFT, 30, 259, 420, 23);
     password = control(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL | ES_UPPERCASE,
                        29, 287, 422, 35, 107, large, WS_EX_CLIENTEDGE);
@@ -287,7 +302,9 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE module, HINSTANCE, PWSTR, int show) {
-    SetProcessDPIAware();
+    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES};
+    if (!InitCommonControlsEx(&controls)) InitCommonControls();
+    if (!IsProcessDPIAware()) SetProcessDPIAware();
     auto screen = GetDC(nullptr);
     dpi = GetDeviceCaps(screen, LOGPIXELSX);
     ReleaseDC(nullptr, screen);

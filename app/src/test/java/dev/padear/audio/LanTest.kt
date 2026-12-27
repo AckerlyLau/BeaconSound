@@ -4,6 +4,7 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
@@ -18,6 +19,20 @@ import org.junit.Test
 
 class LanTest {
     private val local = InetAddress.getByName("127.0.0.1")
+
+    @Test fun cipherReuseSurvivesAnInvalidPacketBetweenValidPackets() {
+        val session = SessionKey("ABCDEFGHJKLM", ByteArray(16))
+        for (seq in 1..100) {
+            val ack = session.acknowledge(723, seq)
+            if (seq == 50) {
+                ack[12] = ack[12].inc()
+                assertNull(session.decrypt(ack, ack.size))
+            } else {
+                assertArrayEquals(Stream.ready, session.decrypt(ack, ack.size))
+            }
+        }
+    }
+
     @Test fun authenticatedSessionRejectsInvalidOrReplayedFramesAndFillsShortGaps() {
         Lan(local, 0).use { listener ->
             val data = mutableListOf<Int>()
@@ -47,18 +62,65 @@ class LanTest {
                 send(ByteArray(32))
                 send(packet(1, "PLAY".toByteArray()))
                 assertArrayEquals(packet(1 or Int.MIN_VALUE, "OK01".toByteArray()), receive())
+                // Prepare both before sending so the adjacent swap does not depend on cipher setup time.
                 val first = packet(2, ByteArray(PCM_SIZE) { 12 })
+                val second = packet(3, ByteArray(PCM_SIZE) { 22 })
+                send(second)
+                send(second)
                 send(first)
                 send(first)
-                send(packet(3, ByteArray(PCM_SIZE) { 22 }).also { it[13] = it[13].inc() })
-                send(packet(4, ByteArray(PCM_SIZE) { 30 }))
+                send(packet(4, ByteArray(PCM_SIZE) { 11 }).also { it[13] = it[13].inc() })
+                send(packet(5, ByteArray(PCM_SIZE) { 30 }))
                 send(packet(12, ByteArray(PCM_SIZE) { 77 }))
-                send(packet(13, "STOP".toByteArray()))
+                // Packet 40 and the exact ACK interval boundary (41) were lost.
+                send(packet(42, ByteArray(PCM_SIZE) { 42 }))
+                assertArrayEquals(packet(42 or Int.MIN_VALUE, "OK01".toByteArray()), receive())
+                send(packet(82, ByteArray(PCM_SIZE) { 82 }))
+                assertArrayEquals(packet(82 or Int.MIN_VALUE, "OK01".toByteArray()), receive())
+                send(packet(83, "STOP".toByteArray()))
                 run.get(3, TimeUnit.SECONDS)
                 assertEquals("127.0.0.1", peer)
-                assertEquals(listOf(12, 0, 30, 77), data)
+                assertEquals(listOf(12, 22, 22, 30, 77, 42, 82), data)
             }
         }
+    }
+
+    @Test fun twoEarlyFramesWaitForPredecessorAndDrainInOrder() {
+        val received = mutableListOf<Int>()
+        val window = PcmWindow { received.add(it.first().toInt()) }
+        window.probe(1)
+        window.add(4, ByteArray(PCM_SIZE) { 4 }, 0)
+        window.add(3, ByteArray(PCM_SIZE) { 3 }, 5_000_000)
+        assertTrue(window.seen(3))
+        assertTrue(received.isEmpty())
+        assertEquals(1, window.timeoutMs(9_100_000))
+        window.add(2, ByteArray(PCM_SIZE) { 2 }, 9_500_000)
+        assertEquals(listOf(2, 3, 4), received)
+        assertTrue(window.seen(2))
+        window.add(25, ByteArray(PCM_SIZE) { 25 }, 10_000_000)
+        assertEquals(listOf(2, 3, 4, 25), received)
+    }
+
+    @Test fun missingStereoFramesFadeToSilenceAtTheDeadline() {
+        val frames = mutableListOf<ByteArray>()
+        val window = PcmWindow { frames.add(it) }
+        val tail = ByteBuffer.allocate(PCM_SIZE).order(ByteOrder.LITTLE_ENDIAN)
+        tail.putShort(PCM_SIZE - 4, 12000).putShort(PCM_SIZE - 2, -6000)
+        val next = ByteArray(PCM_SIZE) { 33 }
+        window.probe(1)
+        window.add(2, tail.array(), 0)
+        window.add(5, next, 20_000_000)
+        assertEquals(1, frames.size)
+        window.timeoutMs(30_000_000)
+        assertEquals(4, frames.size)
+        val faded = ByteBuffer.wrap(frames[1]).order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(12000, faded.short.toInt())
+        assertEquals(-6000, faded.short.toInt())
+        assertEquals(6000, faded.getShort(60 * 4).toInt())
+        assertEquals(-3000, faded.getShort(60 * 4 + 2).toInt())
+        assertTrue(frames[1].drop(480).all { it == 0.toByte() })
+        assertArrayEquals(ByteArray(PCM_SIZE), frames[2])
+        assertSame(next, frames[3])
     }
 
     @Test fun windowsSenderInterop() {

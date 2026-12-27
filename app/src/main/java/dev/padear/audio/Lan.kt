@@ -9,8 +9,10 @@ import java.net.InetSocketAddress
 import java.net.SocketAddress
 import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.security.GeneralSecurityException
 import java.security.SecureRandom
+import java.util.TreeMap
 import javax.crypto.Cipher
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
@@ -32,11 +34,14 @@ internal class SessionKey(pass: String, salt: ByteArray) {
         "AES"
     )
 
+    // Both are confined to the receive loop. Each datagram still gets its own nonce.
+    private val decryptor = Cipher.getInstance("AES/GCM/NoPadding")
+    private val encryptor = Cipher.getInstance("AES/GCM/NoPadding")
+
     fun decrypt(packet: ByteArray, size: Int): ByteArray? {
         return try {
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, secret, GCMParameterSpec(128, packet, 0, 12))
-            cipher.doFinal(packet, 12, size - 12)
+            decryptor.init(Cipher.DECRYPT_MODE, secret, GCMParameterSpec(128, packet, 0, 12))
+            decryptor.doFinal(packet, 12, size - 12)
         } catch (_: GeneralSecurityException) {
             null
         }
@@ -45,9 +50,77 @@ internal class SessionKey(pass: String, salt: ByteArray) {
     // Requests and acknowledgements use disjoint nonce ranges. A sequence is accepted once.
     fun acknowledge(prefix: Long, sequence: Int): ByteArray {
         val nonce = ByteBuffer.allocate(12).putLong(prefix).putInt(sequence or Int.MIN_VALUE).array()
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, secret, GCMParameterSpec(128, nonce))
-        return nonce + cipher.doFinal(Stream.ready)
+        encryptor.init(Cipher.ENCRYPT_MODE, secret, GCMParameterSpec(128, nonce))
+        return nonce + encryptor.doFinal(Stream.ready)
+    }
+}
+
+/** In-order PCM bypasses the map. Only a gap incurs up to two packets (10 ms) of waiting. */
+internal class PcmWindow(private val emit: (ByteArray) -> Unit) {
+    private val early = TreeMap<Int, ByteArray>()
+    private var previous = 0
+    private var lastFrame: ByteArray? = null
+    private var deadline = 0L
+
+    fun seen(seq: Int) = seq <= previous || (early.isNotEmpty() && early.containsKey(seq))
+
+    fun probe(seq: Int) {
+        previous = seq
+        early.clear()
+        lastFrame = null
+    }
+
+    fun add(seq: Int, pcm: ByteArray, now: Long) {
+        if (seq == previous + 1) {
+            deliver(seq, pcm)
+            while (early.isNotEmpty() && early.firstKey() == previous + 1) {
+                val next = early.pollFirstEntry()!!
+                deliver(next.key, next.value)
+            }
+        } else {
+            if (early.isEmpty()) deadline = now + 10_000_000L
+            early[seq] = pcm
+            if (seq - previous > 3) flush()
+        }
+    }
+
+    fun timeoutMs(now: Long): Int {
+        if (early.isEmpty()) return 400
+        val remaining = deadline - now
+        if (remaining > 0) return ((remaining + 999_999) / 1_000_000).toInt()
+        flush()
+        return 400
+    }
+
+    fun flush() {
+        early.forEach { (seq, pcm) -> deliver(seq, pcm) }
+        early.clear()
+    }
+
+    private fun deliver(seq: Int, pcm: ByteArray) {
+        val missing = seq - previous - 1
+        if (missing in 1..3) {
+            emit(fadeOut(lastFrame))
+            repeat(missing - 1) { emit(ByteArray(PCM_SIZE)) }
+        }
+        emit(pcm)
+        lastFrame = pcm
+        previous = seq
+    }
+
+    private fun fadeOut(last: ByteArray?): ByteArray {
+        val frame = ByteArray(PCM_SIZE)
+        if (last == null) return frame
+        val input = ByteBuffer.wrap(last).order(ByteOrder.LITTLE_ENDIAN)
+        val left = input.getShort(PCM_SIZE - 4).toInt()
+        val right = input.getShort(PCM_SIZE - 2).toInt()
+        val output = ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN)
+        // Ramp both channels independently over 2.5 ms, then leave the rest silent.
+        for (i in 120 downTo 1) {
+            output.putShort((left * i / 120).toShort())
+            output.putShort((right * i / 120).toShort())
+        }
+        return frame
     }
 }
 
@@ -61,7 +134,6 @@ internal class Lan(address: InetAddress, port: Int = PORT) : Closeable {
     val localPort: Int get() = socket.localPort
     private var peer: SocketAddress? = null
     private var prefix = 0L
-    private var previous = 0
     private var lastData = 0L
 
     /** Blocking network loop. No call into the audio driver is made on this thread. */
@@ -69,10 +141,18 @@ internal class Lan(address: InetAddress, port: Int = PORT) : Closeable {
         // One extra byte distinguishes an oversized, truncated datagram from a valid frame.
         val bytes = ByteArray(PCM_SIZE + 29)
         val packet = DatagramPacket(bytes, bytes.size)
+        val window = PcmWindow(onFrame)
+        var lastAckedSeq = 0
+        var timeout = socket.soTimeout
         var lastAnnouncement = 0L
         while (!socket.isClosed) {
             val now = System.nanoTime()
             if (peer != null && now - lastData > 4_000_000_000L) throw IOException("电脑连接超时")
+            val nextTimeout = window.timeoutMs(now)
+            if (timeout != nextTimeout) {
+                socket.soTimeout = nextTimeout
+                timeout = nextTimeout
+            }
             try {
                 packet.length = bytes.size
                 socket.receive(packet)
@@ -92,7 +172,7 @@ internal class Lan(address: InetAddress, port: Int = PORT) : Closeable {
             val header = ByteBuffer.wrap(bytes)
             val id = header.long
             val seq = header.int
-            if (seq <= previous || (peer != null && id != prefix)) continue
+            if (window.seen(seq) || (peer != null && id != prefix)) continue
             if (peer == null && packet.length != 32) continue
             val clear = key.decrypt(bytes, packet.length) ?: continue
             val probe = clear.contentEquals(play)
@@ -102,17 +182,17 @@ internal class Lan(address: InetAddress, port: Int = PORT) : Closeable {
                 prefix = id
                 onConnect(packet.address.hostAddress ?: "Windows")
             }
-            if (clear.contentEquals(stop)) return
+            if (clear.contentEquals(stop)) {
+                window.flush()
+                return
+            }
             if (!probe && clear.size != PCM_SIZE) continue
             lastData = System.nanoTime()
-            if (probe || seq % 40 == 0) send(key.acknowledge(prefix, seq), source)
-            if (!probe) {
-                // Conceal short gaps. After a long stall jump directly to the live frame.
-                val missing = seq - previous - 1
-                if (missing in 1..3) repeat(missing) { onFrame(ByteArray(PCM_SIZE)) }
-                onFrame(clear)
+            if (probe || seq - lastAckedSeq >= 40) {
+                send(key.acknowledge(prefix, seq), source)
+                lastAckedSeq = seq
             }
-            previous = seq
+            if (probe) window.probe(seq) else window.add(seq, clear, lastData)
         }
     }
 

@@ -20,18 +20,17 @@ import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.Process
 import android.util.Log
 import java.io.BufferedInputStream
 import java.io.Closeable
 import java.io.DataInputStream
 import java.io.IOException
-import java.net.Inet4Address
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -80,9 +79,16 @@ class ReceiverService : Service() {
     }
     private val devices = object : AudioDeviceCallback() {
         override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>) {
-            if (removed.any { it.id != 0 && (it.id == state.value.deviceId || it.id == routedId) }) {
-                finish("选定的播放设备已断开")
+            val status = state.value
+            val lost = removed.firstOrNull {
+                it.id != 0 && (it.id == status.deviceId || it.id == routedId)
+            }?.route() ?: return
+            if (status.phase == Phase.PLAYING && lost.bluetooth) {
+                // A profile switch can remove the old port before the new one appears.
+                // Output mutes a mismatched explicit route and enforces its own timeout.
+                if (status.deviceId != 0 || audio.outputs().any { routeMatches(lost, it.route()) }) return
             }
+            finish("选定的播放设备已断开")
         }
     }
 
@@ -111,7 +117,11 @@ class ReceiverService : Service() {
             )
             state.value = config
             try {
-                foreground("正在准备接收")
+                val notice = notification("正在准备接收")
+                if (Build.VERSION.SDK_INT >= 29) {
+                    startForeground(NOTICE, notice, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+                } else startForeground(NOTICE, notice)
                 val session = Session(config, computer)
                 current = session
                 thread(name = "PadEar receiver") { session.run() }
@@ -123,22 +133,30 @@ class ReceiverService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun foreground(text: String, playing: Boolean = false) {
+    private fun notification(text: String): Notification {
         val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), flags)
+        val activity = Intent(this, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        val open = PendingIntent.getActivity(this, 0, activity, flags)
         val stop = PendingIntent.getService(this, 1, Intent(this, javaClass).setAction(STOP), flags)
-        val notice = Notification.Builder(this, CHANNEL)
+        return Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_wave)
             .setContentTitle("声桥 PadEar")
             .setContentText(text)
             .setContentIntent(open)
             .addAction(Notification.Action.Builder(null, "停止接收", stop).build())
             .setOngoing(true).setOnlyAlertOnce(true).build()
-        if (Build.VERSION.SDK_INT >= 29) {
-            val type = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-            startForeground(NOTICE, notice,
-                if (playing) type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else type)
-        } else startForeground(NOTICE, notice)
+    }
+
+    private fun updateNotice(text: String) {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) return
+        try {
+            notifications.notify(NOTICE, notification(text))
+        } catch (e: RuntimeException) {
+            Log.w("PadEar", "Notification update failed", e)
+        }
     }
 
     private fun finish(message: String) {
@@ -161,7 +179,7 @@ class ReceiverService : Service() {
     private inner class Session(val config: Status, val computer: String?) : Closeable {
         private val closed = AtomicBoolean(false)
         private val sockets = mutableListOf<Closeable>()
-        private val packets = LivePackets()
+        private val packets = LivePackets(config.bluetooth, config.stable)
         private var worker: Thread? = null
         @Volatile private var duck = 1f
         private val focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
@@ -200,10 +218,18 @@ class ReceiverService : Service() {
             sockets.forEach(::closeSocket)
         }
 
+        @SuppressLint("WakelockTimeout") // A session can last hours. Closing its sockets unblocks both receive loops.
         fun run() {
             var result = "电脑已停止发送"
             try {
-                if (computer == null) network() else bluetooth(computer)
+                val wake = getSystemService(PowerManager::class.java)!!
+                    .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PadEar:audio")
+                wake.acquire()
+                try {
+                    if (computer == null) network() else bluetooth(computer)
+                } finally {
+                    wake.release()
+                }
             } catch (e: Exception) {
                 if (!closed.get()) {
                     Log.w("PadEar", "Receiver stopped", e)
@@ -223,21 +249,13 @@ class ReceiverService : Service() {
 
         @Suppress("DEPRECATION")
         private fun network() {
-            val cm = getSystemService(ConnectivityManager::class.java)!!
-            val ip = (listOfNotNull(cm.activeNetwork) + cm.allNetworks).distinct()
-                .filter { net ->
-                    val caps = cm.getNetworkCapabilities(net)
-                    caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true ||
-                        caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true
-                }
-                .flatMap { cm.getLinkProperties(it)?.linkAddresses.orEmpty() }
-                .map { it.address }.filterIsInstance<Inet4Address>()
-                .firstOrNull { !it.isLoopbackAddress }
-            checkNotNull(ip) { "请先与电脑连接同一个 Wi-Fi 或有线局域网" }
+            val ip = checkNotNull(getSystemService(ConnectivityManager::class.java)!!.lanAddress()) {
+                "请连接同一 Wi-Fi、有线局域网或开启热点"
+            }
             val lan = own(Lan(ip))
             post {
                 state.value = config.copy(phase = Phase.WAITING, address = ip.hostAddress!!, code = lan.code)
-                foreground("等待局域网连接 · ${ip.hostAddress}")
+                updateNotice("等待局域网连接 · ${ip.hostAddress}")
             }
             val wifi = applicationContext.getSystemService(WifiManager::class.java)
             val mode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY
@@ -268,7 +286,7 @@ class ReceiverService : Service() {
             val server = own(adapter.listenUsingRfcommWithServiceRecord("PadEar", Stream.serviceId))
             post {
                 state.value = config.copy(phase = Phase.WAITING, peer = name, address = adapter.name.orEmpty())
-                foreground("等待 $name 通过蓝牙连接")
+                updateNotice("等待 $name 通过蓝牙连接")
             }
             while (!closed.get()) {
                 val client = server.accept()
@@ -316,8 +334,8 @@ class ReceiverService : Service() {
                     ).use { output ->
                         output.start(device, config.bluetooth, config.stable)
                         post {
-                            state.value = config.copy(phase = Phase.PLAYING, peer = name)
-                            foreground("正在接收 · $name", true)
+                            state.value = state.value.copy(phase = Phase.PLAYING, peer = name, paused = duck == 0f)
+                            updateNotice("正在接收 · $name")
                         }
                         while (!closed.get()) packets.next()?.let(output::play)
                     }

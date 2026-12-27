@@ -3,6 +3,7 @@
 #define NOMINMAX
 #endif
 #include <winsock2.h>
+#include <mswsock.h>
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <ws2bth.h>
@@ -38,7 +39,9 @@ struct Socket {
         FD_ZERO(&readSet);
         FD_SET(handle, &readSet);
         timeval timeout{timeoutMs / 1000, (timeoutMs % 1000) * 1000};
-        if (select(0, &readSet, nullptr, nullptr, &timeout) == 0) return 0;
+        int ready = select(0, &readSet, nullptr, nullptr, &timeout);
+        if (ready < 0) throw wstring(L"等待接收端回复失败，错误码 ") + std::to_wstring(WSAGetLastError());
+        if (ready == 0) return 0;
         int len = recv(handle, static_cast<char*>(data), capacity, 0);
         if (len <= 0) throw wstring(L"未收到回复，请确认安卓端已开始接收。");
         return len;
@@ -48,7 +51,7 @@ struct Socket {
 class Sender {
 public:
     virtual void push(const Frame& pcm) = 0;
-    virtual void finish() {}
+    virtual void finish() noexcept {}
     virtual ~Sender() = default;
 };
 
@@ -132,6 +135,11 @@ public:
         if (InetPtonW(AF_INET, address.c_str(), &target.sin_addr) != 1)
             throw wstring(L"请填写安卓端显示的 IPv4 地址。");
         sock.handle = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (sock.handle == INVALID_SOCKET) throw wstring(L"无法创建局域网连接。");
+        // A phone which is still starting may return ICMP Port Unreachable. Allow retries.
+        BOOL off = FALSE;
+        DWORD returned = 0;
+        WSAIoctl(sock.handle, SIO_UDP_CONNRESET, &off, sizeof(off), nullptr, 0, &returned, nullptr, nullptr);
         if (connect(sock.handle, (sockaddr*)&target, sizeof(target)) != 0)
             throw wstring(L"无法连接这个地址，请检查网络。");
         BYTE response[64];
@@ -159,7 +167,11 @@ public:
                 throw wstring(L"接收端已离线，请在安卓端重新开始接收。");
         }
     }
-    void finish() override { transmit("STOP", 4); }
+    void finish() noexcept override {
+        for (int i = 0; i < 3; ++i) {
+            try { transmit("STOP", 4); } catch (const wstring&) { /* Best effort on disconnect. */ }
+        }
+    }
 };
 
 class BluetoothSender final : public Sender {
@@ -182,16 +194,43 @@ public:
         setsockopt(sock.handle, SOL_RFCOMM, SO_BTH_ENCRYPT, (char*)&yes, sizeof(yes));
         DWORD timeout = 2000;
         setsockopt(sock.handle, SOL_SOCKET, SO_SNDTIMEO, (char*)&timeout, sizeof(timeout));
-        if (connect(sock.handle, (sockaddr*)&target, sizeof(target)) != 0)
-            throw wstring(L"蓝牙连接失败，请先在安卓端选择这台电脑。错误码 ") +
-                std::to_wstring(WSAGetLastError());
+        u_long nonBlocking = 1;
+        if (ioctlsocket(sock.handle, FIONBIO, &nonBlocking) != 0)
+            throw wstring(L"无法配置蓝牙连接。");
+        if (connect(sock.handle, (sockaddr*)&target, sizeof(target)) == SOCKET_ERROR) {
+            int error = WSAGetLastError();
+            if (error == WSAEWOULDBLOCK || error == WSAEINPROGRESS) {
+                while (!cancel) {
+                    fd_set writable, failed;
+                    FD_ZERO(&writable);
+                    FD_SET(sock.handle, &writable);
+                    failed = writable;
+                    timeval wait{0, 200000};
+                    int ready = select(0, nullptr, &writable, &failed, &wait);
+                    if (ready == 0) continue;
+                    int size = sizeof(error);
+                    if (ready < 0 || getsockopt(sock.handle, SOL_SOCKET, SO_ERROR, (char*)&error, &size) != 0)
+                        error = WSAGetLastError();
+                    else if (!error && FD_ISSET(sock.handle, &failed))
+                        error = WSAECONNREFUSED;
+                    break;
+                }
+            }
+            if (cancel) return;
+            if (error) throw wstring(L"蓝牙连接失败，请先在安卓端选择这台电脑。错误码 ") +
+                std::to_wstring(error);
+        }
         if (cancel) return;
+        nonBlocking = 0;
+        if (ioctlsocket(sock.handle, FIONBIO, &nonBlocking) != 0)
+            throw wstring(L"无法恢复蓝牙传输模式。");
         sock.write("PEA1", 4);
         char reply[4];
+        const auto started = GetTickCount64();
         for (int count = 0; count < 4;) {
-            int size = sock.read(reply + count, 4 - count, 4000);
-            if (!size) throw wstring(L"蓝牙接收端没有响应。");
-            count += size;
+            if (cancel) return;
+            if (GetTickCount64() - started >= 4000) throw wstring(L"蓝牙接收端没有响应。");
+            count += sock.read(reply + count, 4 - count, 200);
         }
         if (memcmp(reply, "OK01", 4)) throw wstring(L"请使用配套的声桥接收端。");
         int error;

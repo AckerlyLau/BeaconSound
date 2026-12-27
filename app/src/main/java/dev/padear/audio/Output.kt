@@ -5,10 +5,13 @@ import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioRouting
 import android.media.AudioTrack
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import java.io.Closeable
 import java.nio.ByteBuffer
@@ -31,19 +34,42 @@ internal fun AudioDeviceInfo.label() = when (type) {
     AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_WIRED_HEADSET -> "有线耳机"
     AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_DEVICE,
     AudioDeviceInfo.TYPE_USB_ACCESSORY -> "USB · $productName"
-    AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLE_HEADSET,
-    AudioDeviceInfo.TYPE_BLE_SPEAKER -> "蓝牙 · $productName"
+    AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "蓝牙 · $productName"
+    AudioDeviceInfo.TYPE_BLE_HEADSET, AudioDeviceInfo.TYPE_BLE_SPEAKER -> "蓝牙 LE · $productName"
     else -> productName.toString()
 }
 
-internal val mediaAttributes: AudioAttributes = AudioAttributes.Builder()
-    .setUsage(AudioAttributes.USAGE_MEDIA)
-    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-    .build()
+internal data class AudioRoute(val id: Int, val type: Int, val name: String, val address: String = "") {
+    val bluetooth get() = when (type) {
+        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLE_HEADSET,
+        AudioDeviceInfo.TYPE_BLE_SPEAKER, AudioDeviceInfo.TYPE_HEARING_AID -> true
+        else -> false
+    }
+}
+
+internal fun AudioDeviceInfo.route() = AudioRoute(
+    id, type, productName.toString().trim(), if (Build.VERSION.SDK_INT >= 28) address else "",
+)
+
+internal fun routeMatches(expected: AudioRoute?, actual: AudioRoute?): Boolean {
+    if (expected == null) return true
+    if (actual == null) return false
+    if (expected.id == actual.id && expected.type == actual.type) return true
+    return expected.bluetooth && actual.bluetooth &&
+        ((expected.name.isNotBlank() && expected.name == actual.name) ||
+            (expected.address.isNotBlank() && expected.address.equals(actual.address, ignoreCase = true)))
+}
+
+internal val mediaAttributes by lazy {
+    AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_MEDIA)
+        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+        .build()
+}
 
 internal class PlaybackError(message: String) : Exception(message)
 
-/** Confined to the playback thread, including shutdown. */
+/** Playback reads a single snapshot published by the routing callback. */
 internal class Output(
     private val active: () -> Boolean,
     private val gain: () -> Float,
@@ -54,9 +80,18 @@ internal class Output(
     private var track: AudioTrack? = null
     private var timestampUs = 0L
     private var lastReport = 0L
-    private var expectedId: Int? = null
+    private var expected: AudioRoute? = null
+    private data class Routing(val device: AudioDeviceInfo?, val matches: Boolean)
+    @Volatile private var routing = Routing(null, false)
+    private val listener = AudioRouting.OnRoutingChangedListener { updateRoute(it) }
     private var mismatchSince = 0L
     private var lastGain = -1f
+
+    @Synchronized private fun updateRoute(source: AudioRouting) {
+        if (source !== track) return
+        val device = source.routedDevice
+        routing = Routing(device, routeMatches(expected, device?.route()))
+    }
 
     private fun startDecoder() {
         val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_OPUS, Stream.RATE, 2).apply {
@@ -83,7 +118,7 @@ internal class Output(
             .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
             .setBufferSizeInBytes(maxOf(minimum, when {
                 bluetooth -> 3 * Stream.PCM_BYTES
-                stable -> 12 * PCM_SIZE
+                stable -> 20 * PCM_SIZE
                 else -> 4 * PCM_SIZE
             }))
             .setTransferMode(AudioTrack.MODE_STREAM)
@@ -93,12 +128,14 @@ internal class Output(
             throw PlaybackError("无法选择播放设备，请切换为跟随系统")
         }
         if (Build.VERSION.SDK_INT >= 31 && !bluetooth) {
-            player.setStartThresholdInFrames(minOf(player.bufferSizeInFrames, if (stable) 1920 else 720))
+            player.setStartThresholdInFrames(minOf(player.bufferSizeInFrames, if (stable) 2880 else 720))
         }
-        expectedId = device?.id
+        expected = device?.route()
         // Do not send audible PCM to the speaker while a preferred headset is being routed.
         player.setVolume(if (device == null) gain() else 0f)
         player.play()
+        player.addOnRoutingChangedListener(listener, Handler(Looper.getMainLooper()))
+        updateRoute(player)
     }
 
     fun play(packet: ByteArray) {
@@ -152,8 +189,8 @@ internal class Output(
     private fun write(pcm: ByteBuffer) {
         val player = checkNotNull(track)
         val now = SystemClock.elapsedRealtime()
-        val routed = player.routedDevice
-        val wrongRoute = expectedId != null && expectedId != routed?.id
+        val route = routing
+        val wrongRoute = !route.matches
         if (wrongRoute) {
             if (mismatchSince == 0L) mismatchSince = now
             if (now - mismatchSince >= 2500) throw PlaybackError("系统未切换到指定设备，请检查媒体输出")
@@ -164,7 +201,7 @@ internal class Output(
             lastGain = currentGain
         }
         if (now - lastReport >= 50) {
-            report(routed, Stream.peak(pcm) * currentGain)
+            report(route.device, Stream.peak(pcm) * currentGain)
             lastReport = now
         }
         while (pcm.hasRemaining() && active()) {
@@ -177,8 +214,10 @@ internal class Output(
         }
     }
 
-    override fun close() {
+    @Synchronized override fun close() {
+        track?.removeOnRoutingChangedListener(listener)
         track?.release()
+        track = null
         decoder?.release()
     }
 }

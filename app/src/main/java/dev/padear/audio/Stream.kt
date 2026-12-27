@@ -46,10 +46,15 @@ internal object Stream {
 }
 
 /** Never let a slow output device build up seconds of stale sound. */
-internal class LivePackets {
-    private val queue = ArrayBlockingQueue<ByteArray>(6)
+internal class LivePackets(private val bluetooth: Boolean, stable: Boolean) {
+    private val queue = ArrayBlockingQueue<ByteArray>(if (stable && !bluetooth) 20 else 8)
+    private val target = if (stable) 12 else 4
 
     fun add(packet: ByteArray) {
+        // Let the player catch up during silence. Opus packets are not PCM samples.
+        if (!bluetooth && packet.size == PCM_SIZE && queue.size >= target &&
+            Stream.peak(ByteBuffer.wrap(packet)) < 0.002f
+        ) return
         while (!queue.offer(packet)) queue.poll()
     }
 

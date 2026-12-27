@@ -23,7 +23,7 @@ x86_64-w64-mingw32-windres --preprocessor="$CC" --preprocessor-arg=-E \
     --preprocessor-arg=-xc --preprocessor-arg=-DRC_INVOKED -O coff PadEar.rc build/PadEar.res
 options=(-std=c++17 -O2 -static -s -Wall -Wextra -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0a00
     -I. -I"$opus/include")
-deps=("$opus/.libs/libopus.a" -lws2_32 -lbcrypt -lwinmm -lole32 -luuid -lgdi32 -lbthprops)
+deps=("$opus/.libs/libopus.a" -lws2_32 -lbcrypt -lwinmm -lole32 -luuid -lgdi32 -lbthprops -lcomctl32 -ladvapi32)
 "$CXX" "${options[@]}" -municode -mwindows main.cpp build/PadEar.res "${deps[@]}" -o ../dist/PadEar.exe
 "$CXX" "${options[@]}" tests/probe.cpp "${deps[@]}" -o build/probe.exe
 cp Opus-LICENSE.txt ../dist/

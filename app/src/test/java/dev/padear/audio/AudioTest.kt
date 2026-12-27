@@ -34,10 +34,38 @@ class AudioTest {
         assertEquals(0, pcm.position())
     }
 
-    @Test fun backlogIsBoundedToSixFrames() {
-        val packets = LivePackets()
-        repeat(40) { packets.add(byteArrayOf(it.toByte())) }
-        repeat(6) { assertEquals(34 + it, packets.next()!!.single().toInt()) }
-        assertNull(packets.next())
+    @Test fun queuesKeepTheNewestPacketsAtTheirModeLimit() {
+        fun verify(bluetooth: Boolean, stable: Boolean, capacity: Int) {
+            val packets = LivePackets(bluetooth, stable)
+            repeat(32) { i -> packets.add(ByteArray(PCM_SIZE) { (i + 1).toByte() }) }
+            repeat(capacity) { i ->
+                assertEquals(33 - capacity + i, packets.next()!!.first().toInt())
+            }
+            assertNull(packets.next())
+        }
+        verify(false, false, 8)
+        verify(false, true, 20)
+        verify(true, false, 8)
+        verify(true, true, 8)
+    }
+
+    @Test fun quietPcmTrimsBacklogWithoutReplacingSpeechOrDroppingOpus() {
+        val voice = ByteArray(PCM_SIZE) { 31 }
+        val quiet = ByteArray(PCM_SIZE).also { it[0] = 8 }
+        for ((stable, target) in listOf(false to 4, true to 12)) {
+            val queue = LivePackets(bluetooth = false, stable = stable)
+            repeat(target + 2) { queue.add(voice) }
+            repeat(3) {
+                queue.add(quiet)
+                assertSame(voice, queue.next())
+            }
+            queue.add(quiet)
+            repeat(target - 1) { assertSame(voice, queue.next()) }
+            assertSame(quiet, queue.next())
+            assertNull(queue.next())
+        }
+        val opus = LivePackets(bluetooth = true, stable = false)
+        repeat(8) { opus.add(quiet) }
+        repeat(8) { assertSame(quiet, opus.next()) }
     }
 }

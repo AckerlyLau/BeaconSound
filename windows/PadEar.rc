@@ -1,6 +1,7 @@
 #include <windows.h>
 
 1 ICON "PadEar.ico"
+1 24 "PadEar.manifest"
 2 RCDATA "Opus-LICENSE.txt"
 
 1 VERSIONINFO
