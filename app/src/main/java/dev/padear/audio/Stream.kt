@@ -55,6 +55,12 @@ internal object Stream {
     fun nanos(value: Long): ByteBuffer =
         ByteBuffer.allocate(8).order(ByteOrder.nativeOrder()).apply { putLong(value); flip() }
 
+    fun peak(pcm: ByteArray, bytes: Int = pcm.size): Float {
+        var max = 0
+        for (i in 0 until bytes step 2) max = maxOf(max, abs(pcm.sample(i)))
+        return max / 32768f
+    }
+
     fun peak(pcm: ByteBuffer): Float {
         val samples = pcm.duplicate().order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
         var max = 0
@@ -65,17 +71,18 @@ internal object Stream {
 
 /** Never let a slow output device build up seconds of stale sound. */
 internal class LivePackets(private val bluetooth: Boolean, stable: Boolean) {
-    private val queue = ArrayBlockingQueue<ByteArray>(if (stable && !bluetooth) 20 else 8)
-    private val target = if (stable) 12 else 4
+    private val queue = ArrayBlockingQueue<ByteArray>(when { bluetooth -> 8; stable -> 20; else -> 6 })
+    private val target = if (stable) 12 else 2
 
     fun add(packet: ByteArray) {
         // Let the player catch up during silence. Opus packets are not PCM samples.
         if (!bluetooth && packet.size == PCM_SIZE && queue.size >= target &&
-            Stream.peak(ByteBuffer.wrap(packet)) < 0.002f
+            Stream.peak(packet) < 0.002f
         ) return
         while (!queue.offer(packet)) queue.poll()
     }
 
+    fun size() = queue.size
     fun next(): ByteArray? = queue.poll(40, TimeUnit.MILLISECONDS)
     fun clear() = queue.clear()
 }

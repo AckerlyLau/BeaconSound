@@ -4,6 +4,7 @@ import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioRouting
+import android.media.AudioTimestamp
 import android.media.AudioTrack
 import android.media.MediaCodec
 import android.media.MediaFormat
@@ -24,12 +25,12 @@ internal fun AudioDeviceInfo.label() = when (type) {
     else -> productName.toString()
 }
 
-internal val mediaAttributes by lazy {
-    AudioAttributes.Builder()
-        .setUsage(AudioAttributes.USAGE_MEDIA)
-        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-        .build()
-}
+internal fun audioAttributes(stable: Boolean): AudioAttributes = AudioAttributes.Builder().apply {
+    setUsage(if (stable) AudioAttributes.USAGE_MEDIA else AudioAttributes.USAGE_GAME)
+    setContentType(if (stable) AudioAttributes.CONTENT_TYPE_MUSIC else AudioAttributes.CONTENT_TYPE_UNKNOWN)
+    if (!stable && Build.VERSION.SDK_INT >= 32)
+        setSpatializationBehavior(AudioAttributes.SPATIALIZATION_BEHAVIOR_NEVER)
+}.build()
 
 /** The system owns media routing. Route notifications only update the display. */
 internal class Output(
@@ -37,12 +38,18 @@ internal class Output(
     private val gain: () -> Float,
     private val onRoute: (String) -> Unit,
     private val onPeak: (Float) -> Unit,
+    private val onLatency: (Int, Int) -> Unit = { _, _ -> },
 ) : Closeable {
     private val info = MediaCodec.BufferInfo()
     private var decoder: MediaCodec? = null
     private var track: AudioTrack? = null
     private var timestampUs = 0L
     private var lastReport = 0L
+    private var lastLatency = 0L
+    private val stamp = AudioTimestamp()
+    private val meter = PlayoutMeter()
+    private val resampler = MicroResampler()
+    private lateinit var regulator: PlayoutRegulator
     private val listener = AudioRouting.OnRoutingChangedListener { updateRoute(it) }
     private var lastGain = -1f
 
@@ -69,31 +76,55 @@ internal class Output(
         val minimum = AudioTrack.getMinBufferSize(Stream.RATE, channels, encoding)
         check(minimum > 0) { "当前设备不支持 48 kHz 立体声播放" }
         val player = AudioTrack.Builder()
-            .setAudioAttributes(mediaAttributes)
+            .setAudioAttributes(audioAttributes(stable))
             .setAudioFormat(AudioFormat.Builder()
                 .setSampleRate(Stream.RATE).setChannelMask(channels).setEncoding(encoding).build())
             .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
             .setBufferSizeInBytes(maxOf(minimum, when {
                 bluetooth -> 3 * Stream.PCM_BYTES
-                stable -> 20 * PCM_SIZE
-                else -> 4 * PCM_SIZE
+                // Leave room for underrun recovery. Limit the effective size below.
+                stable -> (4800 + 960) * 4
+                else -> (2400 + 960) * 4
             }))
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
         track = player
-        if (Build.VERSION.SDK_INT >= 31 && !bluetooth) {
-            player.setStartThresholdInFrames(minOf(player.bufferSizeInFrames, if (stable) 2880 else 720))
+        if (!bluetooth) {
+            val capacity = player.bufferCapacityInFrames
+            val desired = if (stable) capacity.coerceIn(3840, 5760) else capacity.coerceIn(1440, 2400)
+            player.setBufferSizeInFrames(desired)
+            if (Build.VERSION.SDK_INT >= 31)
+                player.setStartThresholdInFrames(minOf(player.bufferSizeInFrames, if (stable) 2400 else 480))
         }
         lastGain = gain()
         player.setVolume(lastGain)
         player.play()
+        lastLatency = SystemClock.elapsedRealtime()
+        if (!bluetooth) regulator = PlayoutRegulator(stable, lastLatency)
         player.addOnRoutingChangedListener(listener, Handler(Looper.getMainLooper()))
         updateRoute(player)
     }
 
-    fun play(packet: ByteArray) {
-        val codec = decoder ?: return write(ByteBuffer.wrap(packet))
+    fun play(packet: ByteArray, queuePackets: Int = 0) {
+        val player = checkNotNull(track)
+        val codec = decoder
         val started = SystemClock.elapsedRealtime()
+        if (codec == null) {
+            val queued = meter.queued(player.playbackHeadPosition, queuePackets)
+            val previous = regulator.targetFrames
+            val frames = regulator.outputFrames(queued, player.underrunCount, started)
+            if (regulator.targetFrames > previous) {
+                val needed = regulator.targetFrames + 960
+                if (player.bufferSizeInFrames < needed) player.setBufferSizeInFrames(needed)
+            }
+            val pcm = resampler.process(packet, frames)
+            if (frames > 0) write(player, frames * 4, { Stream.peak(pcm, frames * 4) }) { offset, size ->
+                player.write(pcm, offset, size, AudioTrack.WRITE_NON_BLOCKING)
+            }
+            reportLatency(player, started)
+            return
+        }
+        meter.queued(player.playbackHeadPosition, queuePackets, Stream.PCM_BYTES / 4)
         while (active()) {
             val index = codec.dequeueInputBuffer(5_000)
             if (index >= 0) {
@@ -101,6 +132,7 @@ internal class Output(
                 codec.queueInputBuffer(index, 0, packet.size, timestampUs, 0)
                 timestampUs += Stream.FRAME_US
                 drain(codec, 5_000)
+                reportLatency(player, started)
                 return
             }
             drain(codec, 0)
@@ -128,7 +160,10 @@ internal class Output(
                             val pcm = checkNotNull(codec.getOutputBuffer(index))
                             pcm.position(info.offset)
                             pcm.limit(info.offset + info.size)
-                            write(pcm)
+                            val player = checkNotNull(track)
+                            write(player, pcm.remaining(), { Stream.peak(pcm) }) { _, size ->
+                                player.write(pcm, size, AudioTrack.WRITE_NON_BLOCKING)
+                            }
                         }
                     } finally {
                         codec.releaseOutputBuffer(index, false)
@@ -139,8 +174,17 @@ internal class Output(
         }
     }
 
-    private fun write(pcm: ByteBuffer) {
-        val player = checkNotNull(track)
+    private fun reportLatency(player: AudioTrack, now: Long) {
+        if (now - lastLatency < 500) return
+        lastLatency = now
+        val available = try { player.getTimestamp(stamp) } catch (_: IllegalStateException) { false }
+        val output = if (available) meter.outputLatencyMs(stamp.framePosition, stamp.nanoTime, System.nanoTime()) else -1
+        onLatency(meter.bufferMs, output)
+    }
+
+    private inline fun write(
+        player: AudioTrack, bytes: Int, peak: () -> Float, transfer: (Int, Int) -> Int,
+    ) {
         val now = SystemClock.elapsedRealtime()
         val currentGain = gain()
         if (lastGain != currentGain) {
@@ -148,15 +192,19 @@ internal class Output(
             lastGain = currentGain
         }
         if (now - lastReport >= 50) {
-            onPeak(Stream.peak(pcm) * currentGain)
+            onPeak(peak() * currentGain)
             lastReport = now
         }
-        while (pcm.hasRemaining() && active()) {
-            val written = player.write(pcm, pcm.remaining(), AudioTrack.WRITE_NON_BLOCKING)
+        var offset = 0
+        while (offset < bytes && active()) {
+            val written = transfer(offset, bytes - offset)
             check(written >= 0) { "播放设备写入失败 ($written)" }
             if (written == 0) {
                 check(SystemClock.elapsedRealtime() - now < 2000) { "播放设备无响应" }
                 SystemClock.sleep(2)
+            } else {
+                offset += written
+                meter.wrote(written)
             }
         }
     }

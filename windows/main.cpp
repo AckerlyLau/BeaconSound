@@ -17,6 +17,7 @@ constexpr int AUDIO_OUTPUT = 113, AUDIO_REFRESH = 114, AUDIO_GUIDE = 115;
 constexpr int REMEMBER = 116, AUTO_CONNECT = 117, IDLE_RELEASE = 118;
 constexpr int SEARCH = 119, REQUEST = 120;
 constexpr int clientWidth = 620;
+constexpr wchar_t windowTitle[] = L"声桥 PadEar v" PADEAR_VERSION;
 constexpr wchar_t headphonesOnly[] = L"（仅耳机出声）";
 constexpr wchar_t runKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr COLORREF navy = RGB(17,45,52), green = RGB(0,103,85), mint = RGB(134,242,201),
@@ -76,11 +77,19 @@ bool saveFlag(PCWSTR name, HWND box) {
     message(L"无法保存设置，请检查系统权限。");
     return false;
 }
-wstring startupCommand() {
+wstring executablePath(HANDLE process = nullptr) {
     wstring path(32768, L'\0');
-    DWORD length = GetModuleFileNameW(nullptr, path.data(), DWORD(path.size()));
+    DWORD length = DWORD(path.size());
+    if (process) {
+        if (!QueryFullProcessImageNameW(process, 0, path.data(), &length)) return {};
+    } else length = GetModuleFileNameW(nullptr, path.data(), length);
     if (!length || length >= path.size()) return {};
     path.resize(length);
+    return path;
+}
+wstring startupCommand() {
+    auto path = executablePath();
+    if (path.empty()) return {};
     return L"\"" + path + L"\" --minimized";
 }
 void syncStartup() {
@@ -227,7 +236,7 @@ void paint() {
     TextOutW(dc, px(29), px(15), L"声桥  PadEar", lstrlenW(L"声桥  PadEar"));
     SetTextColor(dc, RGB(188,221,214));
     SelectObject(dc, regular);
-    const wchar_t* info = L"Windows 音频发送端   /   48 kHz 立体声";
+    const wchar_t* info = L"Windows 音频发送端  ·  v" PADEAR_VERSION L"  /  48 kHz 立体声";
     TextOutW(dc, px(30), px(55), info, lstrlenW(info));
     const int bars[] = {5, 13, 22, 10, 6};
     for (int i = 0; i < 5; i++) {
@@ -792,26 +801,64 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
+bool samePath(PCWSTR left, PCWSTR right) {
+    return CompareStringOrdinal(left, -1, right, -1, TRUE) == CSTR_EQUAL;
+}
+
+bool startupPointsTo(const wstring& previous) {
+    wstring command(32768, L'\0');
+    DWORD bytes = DWORD(command.size() * sizeof(wchar_t));
+    if (RegGetValueW(HKEY_CURRENT_USER, runKey, L"PadEar", RRF_RT_REG_SZ, nullptr,
+                     command.data(), &bytes) != ERROR_SUCCESS || command.front() == 0) return false;
+    int argc = 0;
+    auto args = CommandLineToArgvW(command.c_str(), &argc);
+    bool matches = args && argc && samePath(args[0], previous.c_str());
+    if (args) LocalFree(args);
+    return matches;
+}
+
+bool takeInstance(HANDLE& instance, bool minimized, bool& migrateStartup) {
+    constexpr auto mutexName = L"Local\\PadEarSenderSingleInstance";
+    instance = CreateMutexW(nullptr, FALSE, mutexName);
+    if (instance && GetLastError() != ERROR_ALREADY_EXISTS) return true;
+    HWND previous = nullptr;
+    for (int i = 0; instance && i < 20; ++i) {
+        previous = FindWindowW(L"PadEar", nullptr);
+        if (previous) break;
+        Sleep(50);
+    }
+    DWORD pid = 0;
+    if (previous) GetWindowThreadProcessId(previous, &pid);
+    HANDLE process = pid ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid) : nullptr;
+    const auto oldPath = process ? executablePath(process) : wstring{};
+    const auto path = executablePath();
+    bool same = !oldPath.empty() && samePath(oldPath.c_str(), path.c_str());
+    bool exited = false;
+    if (same) {
+        AllowSetForegroundWindow(pid);
+        if (showWindowMessage) PostMessageW(previous, showWindowMessage, 0, 0);
+    } else if (!minimized && !oldPath.empty() && !path.empty()) {
+        migrateStartup = startupPointsTo(oldPath);
+        // QUIT is the tray command used since v1.0. It restores the audio route before exit.
+        exited = PostMessageW(previous, WM_COMMAND, QUIT, 0) &&
+                 WaitForSingleObject(process, 4000) == WAIT_OBJECT_0;
+    }
+    if (process) CloseHandle(process);
+    if (instance) CloseHandle(instance);
+    if (exited) {
+        // Our duplicate handle also kept the old mutex alive. Reacquire before initializing.
+        instance = CreateMutexW(nullptr, FALSE, mutexName);
+        if (instance && GetLastError() != ERROR_ALREADY_EXISTS) return true;
+        if (instance) CloseHandle(instance);
+    }
+    if (!same && !minimized)
+        MessageBoxW(nullptr, L"无法自动退出旧版声桥。请在右下角系统托盘右键单击旧版声桥图标，选择「退出」，再打开新版。",
+                    windowTitle, MB_OK | MB_ICONWARNING);
+    return false;
+}
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE module, HINSTANCE, PWSTR, int show) {
-    HANDLE instance = CreateMutexW(nullptr, FALSE, L"Local\\PadEarSenderSingleInstance");
-    if (!instance) return 1;
-    if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        HWND previous = nullptr;
-        for (int i = 0; i < 20 && !previous; ++i) {
-            previous = FindWindowW(L"PadEar", nullptr);
-            if (!previous) Sleep(50);
-        }
-        if (previous && showWindowMessage) {
-            DWORD pid;
-            GetWindowThreadProcessId(previous, &pid);
-            AllowSetForegroundWindow(pid);
-            PostMessageW(previous, showWindowMessage, 0, 0);
-        }
-        CloseHandle(instance);
-        return 0;
-    }
     bool minimized = false;
     int argc = 0;
     auto args = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -820,6 +867,9 @@ int WINAPI wWinMain(HINSTANCE module, HINSTANCE, PWSTR, int show) {
             if (!wcscmp(args[i], L"--minimized")) minimized = true;
         LocalFree(args);
     }
+    HANDLE instance = nullptr;
+    bool migrateStartup = false;
+    if (!takeInstance(instance, minimized, migrateStartup)) return 0;
     INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES};
     if (!InitCommonControlsEx(&controls)) InitCommonControls();
     if (!IsProcessDPIAware()) SetProcessDPIAware();
@@ -849,9 +899,10 @@ int WINAPI wWinMain(HINSTANCE module, HINSTANCE, PWSTR, int show) {
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
     RECT rect{0,0,px(clientWidth),px(648)};
     AdjustWindowRect(&rect, style, FALSE);
-    HWND window = CreateWindowW(wc.lpszClassName, L"声桥 PadEar", style, CW_USEDEFAULT, CW_USEDEFAULT,
+    HWND window = CreateWindowW(wc.lpszClassName, windowTitle, style, CW_USEDEFAULT, CW_USEDEFAULT,
         rect.right - rect.left, rect.bottom - rect.top, nullptr, nullptr, module, nullptr);
     if (!window) return 1;
+    if (migrateStartup) setStartup(true);
     if (!restored) message(L"无法检查或恢复上次的音频输出，请确认原设备已连接后重启声桥。");
     if (!minimized) {
         ShowWindow(window, show);

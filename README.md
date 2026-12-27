@@ -16,6 +16,13 @@
 
 **手动配对仍可用。** 在电脑的「手动配对码（备用）」输入安卓端显示的 12 位配对码，可带空格，点「开始发送」。地址可留空自动发现。旧版接收端不支持弹窗时请填入本机 IPv4。4 位数字只用于核对，不能填在配对码框中。12 位码能授权电脑发送声音，请勿公开。
 
+## 更新 Windows 发送端
+
+先把新版 `PadEar.exe` 放在准备长期使用的目录，再双击运行。Windows 窗口标题、顶部副标题和安卓首页顶部会显示各自的版本号，例如 `v1.3.0`。
+
+- 再次启动同一路径的程序会唤醒现有窗口。从不同路径手动启动时，新版会请托盘中的旧进程停止发送、恢复电脑音频输出并退出。若开机自启原先指向该进程，声桥会把它迁移到新路径。
+- 接管依据是程序路径，不比较版本号。带 `--minimized` 的自启程序遇到另一目录的实例会静默退出。若旧进程无法退出或超过 4 秒仍无响应，请在右下角托盘右键旧版声桥，点「退出」，再打开新版。
+
 ## 自动连接与取消配对
 
 - 两端默认勾选「记住配对码」。平板点「允许并记住」会开启记忆并将当前 12 位码存入应用私有设置。Windows 在配对成功、收到已配对蓝牙设备的连接信息或手动验证成功时，用当前用户的 [DPAPI](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata) 加密保存配对码，启动时自动回填。
@@ -27,6 +34,22 @@
 ## 安卓端的声音输出
 
 **声音完全跟随 Android 系统媒体输出。** 在系统里切换蓝牙耳机、音箱、有线耳机、USB 声卡或内置扬声器即可。耳机断开、重新连接或切换设备时，声桥保持与电脑的连接，配对码不变。播放时「当前输出」只显示系统报告的设备名称。待机时显示「输出设备跟随系统设置」。
+
+### 降低延迟与查看读数
+
+看视频、玩游戏时，优先选「局域网」和「低延迟」。Windows 按播放设备周期设置采集缓冲，优先发送最新声音。安卓用游戏音频属性，在 Android 12L 及以上请求绕过空间音频，局域网乱序包最多等 5 ms。系统允许时，低延迟模式以 10 ms 起播，稳定模式以 50 ms 起播。持续播放时，声桥观察约 250 ms 内的最低排队量，积压时略微压缩 PCM 包，频繁缺音时提高缓冲目标。若 Wi-Fi 抖动明显，可停止接收后改选「稳定」。
+
+播放时约每半秒更新一次，例如 **端内缓冲 18 ms · 系统输出 ~180 ms**。
+
+| 读数 | 如何使用 |
+| --- | --- |
+| 端内缓冲 | 安卓接收队列与已写入音轨、播放头尚未走过的音频时长的平滑估计。持续偏高时可先核对播放模式、Wi-Fi 和电脑负载。 |
+| 系统输出 | 根据 [Android 音频时间戳](https://developer.android.com/reference/android/media/AudioTimestamp)推算已写入音轨但尚未呈现的时长。设备没有提供新鲜有效的时间戳时自动隐藏。 |
+
+两个读数有重叠，**请勿相加**。它们无法覆盖 Windows 上游、网络传输和耳机内部的所有延迟。每包 5 ms 只表示局域网音频的分包时长。建议播放同一段音画同步测试视频，临时切换内置扬声器或有线耳机作对比。
+
+- **一加平板与 OPPO Enco**。如果端内缓冲很低，蓝牙耳机听起来仍慢，可在蓝牙设备详情的「耳机功能」或「欢律」中试开[游戏模式](https://www.oppo.com/cn/how-to/list/video-84/)。按机型支持情况关闭平板和耳机的空间音频、杜比全景声或 O-Reality，再对比。声桥不会强改系统音效设置。
+- **VB-CABLE**。若使用虚拟声卡，先在停止发送后切换到默认输出作对比。只有虚拟声卡明显更慢时，再在 VB-CABLE 控制面板中记下原值，参考[官方手册](https://vb-audio.com/Cable/VBCABLE_ReferenceManual.pdf)的缓冲统计逐档降低 `Max Latency`。有单独的 `Latency` 选项时也要检查实际设定。出现红色警示、断音或爆音就恢复上一档。
 
 ### 静音待机与恢复播放
 
@@ -93,7 +116,7 @@
 - 局域网模式通配监听 UDP 42868。等待连接时会响应同网段的公开搜索，回复只有设备型号，来源 IP 可见。配对请求包含电脑名。声桥每次请求使用临时 ECDH P-256 密钥，核对码取自请求标识和双方公钥的摘要。允许后才用派生的 AES-128-GCM 密钥加密传送配对码。拒绝、超时或停止接收都不会发出配对码。
 - 已配对的电脑用截取 16 字节的 HMAC-SHA256 标识自动发现，不含明文配对码。同一配对码的发现标识固定。保留旧版手动探测，建立连接仍需验证配对码。每次断开后更换随机盐，用系统库通过 PBKDF2-HMAC-SHA256 重新派生密钥，用 AES-GCM 验证和加密音频。应用不会把音频存入文件或上传服务器。
 - 安卓接收期间使用前台服务、媒体会话和 CPU 唤醒锁。局域网模式从等待连接起尝试持有 Wi-Fi 锁和组播锁，播放结束会释放音频焦点。Android 17 及以上会请求[本地网络访问权限](https://developer.android.com/privacy-and-security/local-network-permission)。蓝牙直连使用系统已配对列表，无需定位或扫描权限。
-- 局域网发送 48 kHz、16 位、双声道 PCM，每包 240 个采样帧。蓝牙使用 [Opus](https://opus-codec.org/downloads/) 128 kbps，每包 20 毫秒。Windows 版内含静态链接的 libopus 1.6.1，许可见 `Opus-LICENSE.txt`。
+- 局域网发送 48 kHz、16 位、双声道 PCM，每包 240 个采样帧。蓝牙使用受限低延迟模式的 [Opus](https://opus-codec.org/downloads/) 128 kbps，每包 20 毫秒。Windows 版内含静态链接的 libopus 1.6.1，许可见 `Opus-LICENSE.txt`。
 
 ## 从源码构建
 
@@ -103,7 +126,7 @@
 ./gradlew :app:assembleDebug :app:lintDebug :app:testDebugUnitTest
 ```
 
-调试 APK 在 `app/build/outputs/apk/debug/`。执行 `./gradlew :app:assembleRelease` 可生成经 R8 优化的 APK。未配置发行签名时使用本机调试证书，供个人试用。Windows EXE 未做 Authenticode 签名。
+调试 APK 在 `app/build/outputs/apk/debug/`。执行 `./gradlew :app:assembleRelease -PversionName=1.3.0` 可生成经 R8 优化的 APK。首页读取实际安装包的版本名。未配置发行签名时使用本机调试证书，供个人试用。Windows EXE 未做 Authenticode 签名。
 
 Windows 发送端可在 Ubuntu 上交叉编译。需要 MinGW-w64 POSIX 线程版 C++ 工具链、binutils、make、curl、tar 和 sha256sum。
 
@@ -111,7 +134,7 @@ Windows 发送端可在 Ubuntu 上交叉编译。需要 MinGW-w64 POSIX 线程�
 ./windows/build.sh
 ```
 
-脚本校验并编译 libopus，输出 `dist/PadEar.exe` 和 `windows/build/probe.exe`。可用环境变量 `OPUS_DIR` 指向已为 Windows x64 编译的 libopus 1.6.1 源码目录。运行 `probe.exe --self-test` 可验证蓝牙协商和降级、发现标识、DPAPI 保存和清除、静音检测、采样率转换、虚拟声卡识别、分角色回滚与注册表恢复。测试使用模拟设备和单独的临时注册表项。
+Windows 构建默认显示 `1.3.0`，也可用环境变量 `VERSION_NAME` 指定版本。脚本校验并编译 libopus，输出 `dist/PadEar.exe` 和 `windows/build/probe.exe`。可用环境变量 `OPUS_DIR` 指向已为 Windows x64 编译的 libopus 1.6.1 源码目录。运行 `probe.exe --self-test` 可验证采集周期、线程优先级恢复、突发积压裁剪、蓝牙协商和降级、发现标识、DPAPI 保存和清除、静音检测、采样率转换、虚拟声卡识别、分角色回滚与注册表恢复。测试使用模拟设备和单独的临时注册表项。
 
 设置 `PADEAR_PROBE` 为该程序的绝对路径，或指向能传递两个命令行参数的 Wine 启动脚本，运行下列命令可验证原有连接、搜索与弹窗配对、模拟蓝牙引导升级三条路径。测试使用本机回环地址，检查 CNG 与 JCA 的核对码和解密结果，每条路径发送 4 秒测试音。
 

@@ -1,5 +1,6 @@
 #pragma once
 #include "audio_route.hpp"
+#include <avrt.h>
 #include <mmreg.h>
 #include <chrono>
 #include <cmath>
@@ -110,6 +111,34 @@ public:
     }
 };
 
+class CapturePriority {
+    SystemLibrary avrt{L"avrt.dll"};
+    HANDLE task = nullptr;
+    decltype(&AvRevertMmThreadCharacteristics) revert =
+        avrt.get<decltype(&AvRevertMmThreadCharacteristics)>("AvRevertMmThreadCharacteristics");
+    int previous = GetThreadPriority(GetCurrentThread());
+public:
+    CapturePriority() {
+        auto enter = avrt.get<decltype(&AvSetMmThreadCharacteristicsW)>("AvSetMmThreadCharacteristicsW");
+        DWORD index = 0;
+        if (enter && revert) task = enter(L"Pro Audio", &index);
+        if (previous != THREAD_PRIORITY_ERROR_RETURN)
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    }
+    ~CapturePriority() {
+        if (task) revert(task);
+        if (previous != THREAD_PRIORITY_ERROR_RETURN) SetThreadPriority(GetCurrentThread(), previous);
+    }
+};
+
+inline REFERENCE_TIME captureDuration(REFERENCE_TIME period) {
+    return std::max<REFERENCE_TIME>(period * 2, 200000);
+}
+
+inline void trimCaptureBurst(std::vector<Frame>& frames, bool testing) {
+    if (!testing && frames.size() > 6) frames.erase(frames.begin(), frames.end() - 4);
+}
+
 class Loopback {
     ComPtr<IAudioClient> client;
     ComPtr<IAudioCaptureClient> capture;
@@ -129,13 +158,16 @@ public:
         checkAudio(client->GetMixFormat(&raw), L"读取声音格式失败");
         std::unique_ptr<WAVEFORMATEX, decltype(&CoTaskMemFree)> format(raw, CoTaskMemFree);
         converter = std::make_unique<StereoConverter>(*format);
+        REFERENCE_TIME defaultPeriod = 0;
+        client->GetDevicePeriod(&defaultPeriod, nullptr);
         checkAudio(client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
-            500000, 0, raw, nullptr), L"回环采集初始化失败，请关闭独占音频应用");
+            captureDuration(defaultPeriod), 0, raw, nullptr), L"回环采集初始化失败，请关闭独占音频应用");
         checkAudio(client->GetService(IID_PPV_ARGS(&capture)), L"无法取得回环音频");
     }
 
     void stream(Sender& sender, std::atomic_bool& cancel, std::atomic_bool& test,
                 std::atomic_int& peak, bool idleRelease, void (*idleChanged)(bool)) {
+        CapturePriority priority;
         SilenceGate gate;
         idleRelease = idleRelease && sender.supportsIdle();
         checkAudio(client->Start(), L"启动音频采集失败");
@@ -161,6 +193,7 @@ public:
             sender.push(frame);
         };
         std::vector<Frame> frames;
+        frames.reserve(6);
         while (!cancel) {
             UINT32 count = 0;
             checkAudio(capture->GetNextPacketSize(&count), L"播放设备已更换，请重新连接");
@@ -183,6 +216,7 @@ public:
             converter->feed((flags & AUDCLNT_BUFFERFLAGS_SILENT) ? nullptr : data, count,
                             [&](const Frame& f) { frames.push_back(f); });
             checkAudio(capture->ReleaseBuffer(count), L"释放采集缓冲区失败");
+            trimCaptureBurst(frames, testSegment < 200 || test.load());
             for (auto& frame : frames) if (!cancel) sendOne(frame);
             lastAudio = Clock::now();
             nextSilence = lastAudio + 35ms;

@@ -588,10 +588,42 @@ class PlaybackTest {
         assertNull(frames.next())
     }
 
+    @Test fun gameAndStableAttributesAndLatencyFollowTheActiveTrack() {
+        val low = audioAttributes(false)
+        assertEquals(AudioAttributes.USAGE_GAME, low.usage)
+        assertEquals(AudioAttributes.CONTENT_TYPE_UNKNOWN, low.contentType)
+        assertEquals(AudioAttributes.SPATIALIZATION_BEHAVIOR_NEVER, low.spatializationBehavior)
+        val stable = audioAttributes(true)
+        assertEquals(AudioAttributes.USAGE_MEDIA, stable.usage)
+        assertEquals(AudioAttributes.CONTENT_TYPE_MUSIC, stable.contentType)
+        withReceiver { service, _ ->
+            val status = ReceiverService.status
+            val audio = shadowOf(service.getSystemService(AudioManager::class.java)!!)
+            TestSender(PORT).use { pc ->
+                pc.query(status.value.code)
+                pc.play()
+                pc.send(pc.packet(2, ByteArray(PCM_SIZE) { 12 }))
+                await { status.value.phase == Phase.PLAYING }
+                assertEquals(low.usage, audio.lastAudioFocusRequest.audioFocusRequest.audioAttributes.usage)
+                SystemClock.sleep(550)
+                pc.send(pc.packet(3, ByteArray(PCM_SIZE) { 12 }))
+                await { status.value.bufferMs >= 0 }
+                assertEquals(-1, status.value.outputLatencyMs)
+                pc.send(pc.packet(4, "IDLE".toByteArray()))
+                pc.receive()
+                await { status.value.phase == Phase.STANDBY }
+                assertEquals(-1, status.value.bufferMs)
+                assertEquals(-1, status.value.outputLatencyMs)
+            }
+        }
+    }
+
     @Test fun pcmReachesTheMediaTrackWithoutByteOrChannelChanges() {
         val received = ByteArrayOutputStream()
+        var expected = audioAttributes(false)
         val callback = ShadowAudioTrack.OnAudioDataWrittenListener { player, bytes, format ->
-            assertEquals(AudioAttributes.USAGE_MEDIA, player.audioAttributes.usage)
+            assertEquals(expected.usage, player.audioAttributes.usage)
+            assertEquals(expected.contentType, player.audioAttributes.contentType)
             assertNull(player.preferredDevice)
             assertEquals(48_000, format.sampleRate)
             assertEquals(AudioFormat.CHANNEL_OUT_STEREO, format.channelMask)
@@ -605,6 +637,7 @@ class PlaybackTest {
             ShadowAudioTrack.setRoutedDevice(headset)
             val packet = ByteArray(PCM_SIZE) { it.toByte() }
             for (stable in listOf(false, true)) {
+                expected = audioAttributes(stable)
                 Output({ true }, { 0.5f }, { label -> assertEquals(headset.label(), label) }, {}).use {
                     it.start(bluetooth = false, stable = stable)
                     it.play(packet)

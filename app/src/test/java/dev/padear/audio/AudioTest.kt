@@ -58,12 +58,15 @@ class AudioTest {
         fun verify(bluetooth: Boolean, stable: Boolean, capacity: Int) {
             val packets = LivePackets(bluetooth, stable)
             repeat(32) { i -> packets.add(ByteArray(PCM_SIZE) { (i + 1).toByte() }) }
+            assertEquals(capacity, packets.size())
             repeat(capacity) { i ->
+                assertEquals(capacity - i, packets.size())
                 assertEquals(33 - capacity + i, packets.next()!!.first().toInt())
             }
+            assertEquals(0, packets.size())
             assertNull(packets.next())
         }
-        verify(false, false, 8)
+        verify(false, false, 6)
         verify(false, true, 20)
         verify(true, false, 8)
         verify(true, true, 8)
@@ -72,7 +75,7 @@ class AudioTest {
     @Test fun quietPcmTrimsBacklogWithoutReplacingSpeechOrDroppingOpus() {
         val voice = ByteArray(PCM_SIZE) { 31 }
         val quiet = ByteArray(PCM_SIZE).also { it[0] = 8 }
-        for ((stable, target) in listOf(false to 4, true to 12)) {
+        for ((stable, target) in listOf(false to 2, true to 12)) {
             val queue = LivePackets(bluetooth = false, stable = stable)
             repeat(target + 2) { queue.add(voice) }
             repeat(3) {

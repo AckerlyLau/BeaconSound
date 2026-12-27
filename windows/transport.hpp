@@ -7,6 +7,15 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <ws2bth.h>
+// Some MinGW qos2.h versions use the flow ID types before declaring them.
+#ifdef __MINGW32__
+using QOS_FLOWID = UINT32;
+using PQOS_FLOWID = QOS_FLOWID*;
+#endif
+#include <qos2.h>
+#ifndef QOS_NON_ADAPTIVE_FLOW
+#define QOS_NON_ADAPTIVE_FLOW 0x00000002
+#endif
 #include <bluetoothapis.h>
 #include <bcrypt.h>
 #include <opus.h>
@@ -124,8 +133,46 @@ inline std::vector<ULONG> broadcastTargets(SOCKET socket) {
     return targets;
 }
 
+// Only load optional scheduling/network services from System32. Wine may expose stubs.
+class SystemLibrary {
+    HMODULE module = nullptr;
+public:
+    explicit SystemLibrary(PCWSTR name) {
+        if (!GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version"))
+            module = LoadLibraryExW(name, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+    SystemLibrary(const SystemLibrary&) = delete;
+    ~SystemLibrary() { if (module) FreeLibrary(module); }
+
+    template<typename Function> Function get(const char* name) const {
+        if (!module) return nullptr;
+        return reinterpret_cast<Function>(reinterpret_cast<void*>(GetProcAddress(module, name)));
+    }
+};
+
+class AudioQos {
+    SystemLibrary library{L"qwave.dll"};
+    HANDLE handle = nullptr;
+    decltype(&QOSCloseHandle) close = library.get<decltype(&QOSCloseHandle)>("QOSCloseHandle");
+public:
+    explicit AudioQos(SOCKET socket) {
+        auto create = library.get<decltype(&QOSCreateHandle)>("QOSCreateHandle");
+        auto add = library.get<decltype(&QOSAddSocketToFlow)>("QOSAddSocketToFlow");
+        QOS_VERSION version{1, 0};
+        QOS_FLOWID flow = 0;
+        HANDLE service = nullptr;
+        if (create && add && close && create(&version, &service)) {
+            if (add(service, socket, nullptr, QOSTrafficTypeAudioVideo, QOS_NON_ADAPTIVE_FLOW, &flow))
+                handle = service;
+            else close(service);
+        }
+    }
+    ~AudioQos() { if (handle) close(handle); }
+};
+
 class LanSender final : public Sender {
     Socket sock;
+    std::unique_ptr<AudioQos> qos;
     BCRYPT_ALG_HANDLE kdf = nullptr, aes = nullptr;
     BCRYPT_KEY_HANDLE key = nullptr;
     BYTE prefix[8]{};
@@ -245,6 +292,7 @@ public:
         if (!found || cancel) throw wstring(L"未找到接收端，请检查配对码和局域网，或手动填写安卓地址。");
         if (connect(sock.handle, (sockaddr*)&target, sizeof(target)) != 0)
             throw wstring(L"无法连接这个地址，请检查网络。");
+        qos = std::make_unique<AudioQos>(sock.handle);
         wchar_t actual[INET_ADDRSTRLEN]{};
         InetNtopW(AF_INET, &target.sin_addr, actual, ARRAYSIZE(actual));
         setup(code, response + 4);
@@ -341,7 +389,7 @@ class BluetoothSender final : public Sender {
 public:
     explicit BluetoothSender(Socket& connected) {
         int error;
-        encoder = opus_encoder_create(48000, 2, OPUS_APPLICATION_AUDIO, &error);
+        encoder = opus_encoder_create(48000, 2, OPUS_APPLICATION_RESTRICTED_LOWDELAY, &error);
         if (!encoder || opus_encoder_ctl(encoder, OPUS_SET_BITRATE(128000)) != OPUS_OK) {
             if (encoder) opus_encoder_destroy(encoder);
             throw wstring(L"无法启动 Opus 编码器。");

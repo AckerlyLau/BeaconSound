@@ -53,6 +53,8 @@ internal data class Status(
     val code: String = "",
     val peer: String = "",
     val playingOn: String = "",
+    val bufferMs: Int = -1,
+    val outputLatencyMs: Int = -1,
     val bluetooth: Boolean = false,
     val stable: Boolean = false,
     val paused: Boolean = false,
@@ -427,7 +429,7 @@ class ReceiverService : Service() {
                     if (upgraded == null || reconnect) waiting(ready, reconnect)
                     try {
                         lan.listen({ name -> if (pairing == code) connected(name) },
-                            { frame -> if (pairing == code) audioFrame(frame) }, ::idle, requests)
+                            { frame -> if (pairing == code) audioFrame(frame) }, ::idle, requests, config.stable)
                     } finally {
                         stopStream()
                     }
@@ -538,7 +540,7 @@ class ReceiverService : Service() {
             val current = state.value
             val source = if (current.bluetooth && !config.bluetooth) config.copy(code = code, address = currentIp()) else current
             state.value = source.copy(phase = Phase.STANDBY, peer = peer, playingOn = "",
-                yielded = yielded, paused = false, message = text)
+                bufferMs = -1, outputLatencyMs = -1, yielded = yielded, paused = false, message = text)
             updateNotice(text)
         }
 
@@ -590,7 +592,7 @@ class ReceiverService : Service() {
             @Volatile private var duck = 1f
             private var worker: Thread? = null
             private val focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                .setAudioAttributes(mediaAttributes)
+                .setAudioAttributes(audioAttributes(config.stable))
                 .setOnAudioFocusChangeListener(::focusChanged, main).build()
 
             fun active() = streamActive && !closed.get() && !yielded
@@ -620,10 +622,10 @@ class ReceiverService : Service() {
                     try {
                         if (!active()) return@thread
                         Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
-                        Output(::active, { volume.value * duck }, ::reportRoute, ::reportPeak).use { output ->
+                        Output(::active, { volume.value * duck }, ::reportRoute, ::reportPeak, ::reportLatency).use { output ->
                             output.start(config.bluetooth, config.stable)
                             post { if (active()) showPlaying() }
-                            while (active()) packets.next()?.let(output::play)
+                            while (active()) packets.next()?.let { output.play(it, packets.size()) }
                         }
                     } catch (e: Exception) {
                         if (!active()) return@thread
@@ -640,6 +642,11 @@ class ReceiverService : Service() {
                     }
                 }
                 return true
+            }
+
+            private fun reportLatency(bufferMs: Int, outputMs: Int) = post {
+                if (active() && state.value.phase == Phase.PLAYING)
+                    state.value = state.value.copy(bufferMs = bufferMs, outputLatencyMs = outputMs)
             }
 
             private fun reportRoute(label: String) = post {

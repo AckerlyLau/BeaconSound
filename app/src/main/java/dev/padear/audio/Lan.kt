@@ -65,8 +65,10 @@ internal class SessionKey(pass: String, salt: ByteArray) {
     }
 }
 
-/** In-order PCM bypasses the map. Only a gap incurs up to two packets (10 ms) of waiting. */
-internal class PcmWindow(private val emit: (ByteArray) -> Unit) {
+/** In-order PCM bypasses the map. Hold gaps for one packet in low latency mode or two in stable mode. */
+internal class PcmWindow(stable: Boolean = false, private val emit: (ByteArray) -> Unit) {
+    private val waitNs = if (stable) 10_000_000L else 5_000_000L
+    private val span = if (stable) 3 else 2
     private val early = TreeMap<Int, ByteArray>()
     private var previous = 0
     private var lastFrame: ByteArray? = null
@@ -100,9 +102,9 @@ internal class PcmWindow(private val emit: (ByteArray) -> Unit) {
                 deliver(next.key, next.value)
             }
         } else {
-            if (early.isEmpty()) deadline = now + 10_000_000L
+            if (early.isEmpty()) deadline = now + waitNs
             early[seq] = pcm
-            if (seq - previous > 3) flush()
+            if (seq - previous > span) flush()
         }
     }
 
@@ -156,7 +158,9 @@ internal class Lan(address: InetAddress? = null, port: Int = PORT, val code: Str
     }
     private var credentials = Credentials(code)
     private val socket = DatagramSocket(if (address == null) InetSocketAddress(port)
-        else InetSocketAddress(address, port)).apply { soTimeout = 400 }
+        else InetSocketAddress(address, port)).apply {
+        try { trafficClass = 0xB8 } catch (_: Exception) { /* DSCP EF is optional. */ }
+    }
     val localPort: Int get() = socket.localPort
 
     private class Peer(val address: InetSocketAddress, val prefix: Long, val sequence: Int)
@@ -210,14 +214,14 @@ internal class Lan(address: InetAddress? = null, port: Int = PORT, val code: Str
 
     fun listen(
         onConnect: (String) -> Unit, onFrame: (ByteArray) -> Unit, onIdle: () -> Unit = {},
-        pairing: LanPairing? = null,
+        pairing: LanPairing? = null, stable: Boolean = false,
     ) {
         if (accepted == null) accept(pairing)
         val peer = checkNotNull(accepted)
         val prefix = peer.prefix
         val bytes = ByteArray(PCM_SIZE + 29)
         val packet = DatagramPacket(bytes, bytes.size)
-        val window = PcmWindow(onFrame)
+        val window = PcmWindow(stable, onFrame)
         window.probe(peer.sequence)
         var lastAckedSeq = peer.sequence
         var lastData = System.nanoTime()

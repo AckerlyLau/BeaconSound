@@ -32,6 +32,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 
 class MainActivity : ComponentActivity() {
     private val prefs by lazy { Prefs(this) }
+    @Suppress("DEPRECATION")
+    private val version by lazy {
+        try { packageManager.getPackageInfo(packageName, 0).versionName.orEmpty() }
+        catch (_: PackageManager.NameNotFoundException) { "" }
+    }
     private var overlayEnabled by mutableStateOf(false)
     private var requestingOverlay = false
     private var batteryExempt by mutableStateOf(false)
@@ -204,7 +209,7 @@ class MainActivity : ComponentActivity() {
             batteryExempt = batteryExempt, onBatterySettings = { dialog = "background" },
             onReset = { if (active) control(ReceiverService.RESET) else idleCode = prefs.resetCode() },
             onResumeAudio = { control(ReceiverService.RESUME) },
-            rememberCode = rememberCode, onRememberCode = { prefs.rememberCode = it; rememberCode = it },
+            version = version, rememberCode = rememberCode, onRememberCode = { prefs.rememberCode = it; rememberCode = it },
         )
 
         val request = status.request

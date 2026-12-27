@@ -1,6 +1,7 @@
 package dev.padear.audio
 
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -26,6 +27,22 @@ import org.robolectric.annotation.GraphicsMode
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class ScreenTest {
     @get:Rule val ui = createComposeRule()
+
+    @Test fun showsVersionAndOnlyAvailablePlaybackMeasurements() {
+        val current = mutableStateOf(Status(phase = Phase.PLAYING, bufferMs = 18, outputLatencyMs = 180))
+        ui.setContent {
+            MaterialTheme {
+                ReceiverScreen(current.value, false, false, {}, {}, {}, {}, {}, false, {}, version = "1.3.0")
+            }
+        }
+        ui.onNodeWithText("PadEar  ·  v1.3.0").assertIsDisplayed()
+        ui.onNodeWithText("端内缓冲 18 ms  ·  系统输出 ~180 ms").assertIsDisplayed()
+        ui.runOnIdle { current.value = current.value.copy(outputLatencyMs = -1) }
+        ui.onNodeWithText("端内缓冲 18 ms").assertIsDisplayed()
+        ui.onNodeWithText("系统输出", substring = true).assertDoesNotExist()
+        ui.runOnIdle { current.value = current.value.copy(phase = Phase.STANDBY) }
+        ui.onNodeWithText("端内缓冲", substring = true).assertDoesNotExist()
+    }
 
     @Test fun showsCodeAndLocksSettingsWhileWaiting() {
         var stop = false

@@ -202,9 +202,25 @@ class LanTest {
         assertTrue(window.seen(3))
     }
 
+    @Test fun lowLatencyWaitsOnlyOnePacketAndFlushesOnTheSecondOvertake() {
+        val delivered = mutableListOf<Int>()
+        val window = PcmWindow { delivered += it.first().toInt() }
+        window.probe(1)
+        window.add(3, ByteArray(PCM_SIZE) { 3 }, 0)
+        assertEquals(5, window.timeoutMs(0))
+        assertEquals(1, window.timeoutMs(4_999_999))
+        assertTrue(delivered.isEmpty())
+        window.timeoutMs(5_000_000)
+        assertEquals(listOf(0, 3), delivered)
+        window.add(5, ByteArray(PCM_SIZE) { 5 }, 6_000_000)
+        window.add(6, ByteArray(PCM_SIZE) { 6 }, 7_000_000)
+        assertTrue(window.seen(4))
+        assertEquals(listOf(0, 3, 3, 5, 6), delivered)
+    }
+
     @Test fun twoEarlyFramesWaitForPredecessorAndDrainInOrder() {
         val received = mutableListOf<Int>()
-        val window = PcmWindow { received.add(it.first().toInt()) }
+        val window = PcmWindow(stable = true) { received.add(it.first().toInt()) }
         window.probe(1)
         window.add(4, ByteArray(PCM_SIZE) { 4 }, 0)
         window.add(3, ByteArray(PCM_SIZE) { 3 }, 5_000_000)
@@ -220,7 +236,7 @@ class LanTest {
 
     @Test fun missingStereoFramesFadeToSilenceAtTheDeadline() {
         val frames = mutableListOf<ByteArray>()
-        val window = PcmWindow { frames.add(it) }
+        val window = PcmWindow(stable = true) { frames.add(it) }
         val tail = ByteBuffer.allocate(PCM_SIZE).order(ByteOrder.LITTLE_ENDIAN)
         tail.putShort(PCM_SIZE - 4, 12000).putShort(PCM_SIZE - 2, -6000)
         val next = ByteArray(PCM_SIZE) { 33 }

@@ -22,6 +22,24 @@ static void testPairing() {
     assert(!RegDeleteKeyW(HKEY_CURRENT_USER, path.c_str()));
 }
 
+static void testCaptureLatency() {
+    assert(captureDuration(0) == 200000);
+    assert(captureDuration(100000) == 200000);
+    assert(captureDuration(180000) == 360000);
+    auto priority = GetThreadPriority(GetCurrentThread());
+    { CapturePriority guard; }
+    assert(GetThreadPriority(GetCurrentThread()) == priority);
+    std::vector<Frame> frames(6);
+    trimCaptureBurst(frames, false);
+    assert(frames.size() == 6);
+    frames.resize(9);
+    for (size_t i = 0; i < frames.size(); ++i) frames[i][0] = short(i);
+    trimCaptureBurst(frames, true);
+    assert(frames.size() == 9);
+    trimCaptureBurst(frames, false);
+    assert(frames.size() == 4 && frames.front()[0] == 5 && frames.back()[0] == 8);
+}
+
 static void testSilence() {
     SilenceGate gate;
     const Clock::time_point now{};
@@ -249,12 +267,13 @@ int main(int argc, char** argv) {
     if (argc == 1 || (argc == 2 && !std::strcmp(argv[1], "--self-test"))) {
         testPairing();
         testSilence();
+        testCaptureLatency();
         testAudioRecovery();
         testOffer({}, 0, false);
         testOffer({}, 'B', false);
         testOffer("ABCDEFGHJKLM", 'B', false);
         WSACleanup();
-        std::puts("OK: PEA2/OK01, missing/unreachable LAN -> B + Opus, HMAC, DPAPI, idle, conversion, virtual device matching, HKCU rollback and recovery");
+        std::puts("OK: WASAPI period, priority restore, burst trimming, PEA2/OK01, missing/unreachable LAN -> B + Opus, HMAC, DPAPI, idle, conversion, virtual device matching, HKCU rollback and recovery");
         return 0;
     }
     if (argc != 3) return 1;

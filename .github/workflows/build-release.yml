@@ -153,8 +153,10 @@ jobs:
           retention-days: 7
 
       - name: Cross-build Windows x64 sender (PadEar.exe)
+        env:
+          VERSION_NAME: ${{ steps.meta.outputs.version_name }}
         run: |
-          JOBS="$(nproc)" bash windows/build.sh
+          JOBS="$(nproc)" VERSION_NAME="$VERSION_NAME" bash windows/build.sh
           test -f dist/PadEar.exe
           test -f windows/build/probe.exe
           x86_64-w64-mingw32-objdump -p dist/PadEar.exe | grep 'DLL Name'

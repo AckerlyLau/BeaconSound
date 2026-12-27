@@ -47,6 +47,7 @@ internal fun ReceiverScreen(
     batteryExempt: Boolean, onBatterySettings: () -> Unit,
     onReset: () -> Unit = {}, onResumeAudio: () -> Unit = {},
     rememberCode: Boolean = true, onRememberCode: (Boolean) -> Unit = {},
+    version: String = "",
 ) {
     BoxWithConstraints(Modifier.fillMaxSize().background(Paper).safeDrawingPadding()) {
         val wide = maxWidth >= 760.dp
@@ -61,8 +62,9 @@ internal fun ReceiverScreen(
                 Icon(painterResource(R.drawable.ic_padear), null, Modifier.size(38.dp), tint = Color.Unspecified)
                 Spacer(Modifier.width(11.dp))
                 Text("声桥", color = Ink, fontSize = 23.sp, fontWeight = FontWeight.Bold)
-                Text("  PadEar", color = Muted, fontSize = 17.sp)
-                Spacer(Modifier.weight(1f))
+                val subtitle = if (version.isBlank()) "PadEar" else "PadEar  ·  v${version.removePrefix("v")}"
+                Text(subtitle, Modifier.weight(1f).padding(start = 8.dp), color = Muted, fontSize = 16.sp,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
                 TextButton(onClick = onHelp) { Text("连接指南", color = Teal) }
             }
             val hero = @Composable { Monitor(status, bluetooth, stable, onToggle, onReset, onResumeAudio) }
@@ -146,6 +148,11 @@ private fun Monitor(
         }
         Text(hint, color = if (status.message.isEmpty() || waiting) Color(0xffbed6d5) else Color(0xffffd5a7),
             fontSize = 14.sp, lineHeight = 21.sp, textAlign = TextAlign.Center)
+        if (playing && status.bufferMs >= 0) {
+            val output = if (status.outputLatencyMs > 0) "  ·  系统输出 ~${status.outputLatencyMs} ms" else ""
+            Text("端内缓冲 ${status.bufferMs} ms$output", color = Mint, fontSize = 14.sp,
+                textAlign = TextAlign.Center)
+        }
         if (status.yielded) {
             Button(onClick = resumeAudio, colors = ButtonDefaults.buttonColors(containerColor = Mint, contentColor = Ink)) {
                 Text("恢复接收")
