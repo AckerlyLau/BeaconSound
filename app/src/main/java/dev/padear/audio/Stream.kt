@@ -1,0 +1,57 @@
+package dev.padear.audio
+
+import java.io.DataInputStream
+import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.UUID
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeUnit
+import kotlin.math.abs
+
+/** A secure RFCOMM byte stream. Packet boundaries can span any number of reads. */
+internal object Stream {
+    val serviceId: UUID = UUID.fromString("7ba51bb4-83c4-4bbc-b1a0-4b86c334c921")
+    const val RATE = 48_000
+    const val FRAME_US = 20_000L
+    const val PCM_BYTES = 960 * 2 * 2
+    val ready = "OK01".toByteArray()
+
+    fun readHello(input: DataInputStream) {
+        if (input.readInt() != 0x50454131) throw IOException("Expected PEA1")
+    }
+
+    fun readPacket(input: DataInputStream): ByteArray {
+        val size = input.readUnsignedShort()
+        if (size !in 1..1275) throw IOException("Invalid Opus packet size")
+        return ByteArray(size).also(input::readFully)
+    }
+
+    // OpusHead, version 1, stereo, zero initial skip, 48 kHz, unity gain, mapping family 0.
+    fun opusHeader(): ByteBuffer = ByteBuffer.allocate(19).order(ByteOrder.LITTLE_ENDIAN).apply {
+        put("OpusHead".toByteArray())
+        put(1).put(2).putShort(0).putInt(RATE).putShort(0).put(0)
+        flip()
+    }
+
+    fun nanos(value: Long): ByteBuffer =
+        ByteBuffer.allocate(8).order(ByteOrder.nativeOrder()).apply { putLong(value); flip() }
+
+    fun peak(pcm: ByteBuffer): Float {
+        val samples = pcm.duplicate().order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+        var max = 0
+        while (samples.hasRemaining()) max = maxOf(max, abs(samples.get().toInt()))
+        return max / 32768f
+    }
+}
+
+/** Never let a slow output device build up seconds of stale sound. */
+internal class LivePackets {
+    private val queue = ArrayBlockingQueue<ByteArray>(6)
+
+    fun add(packet: ByteArray) {
+        while (!queue.offer(packet)) queue.poll()
+    }
+
+    fun next(): ByteArray? = queue.poll(40, TimeUnit.MILLISECONDS)
+}
