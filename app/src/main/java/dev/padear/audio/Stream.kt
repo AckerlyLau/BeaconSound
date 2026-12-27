@@ -23,7 +23,8 @@ internal object Stream {
 
     fun readPacket(input: DataInputStream): ByteArray {
         val size = input.readUnsignedShort()
-        if (size !in 1..1275) throw IOException("Invalid Opus packet size")
+        if (size == 0) return ByteArray(0)
+        if (size > 1275) throw IOException("Invalid Opus packet size")
         return ByteArray(size).also(input::readFully)
     }
 

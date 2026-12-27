@@ -41,10 +41,12 @@ private val CardShape = RoundedCornerShape(25.dp)
 
 @Composable
 internal fun ReceiverScreen(
-    status: Status, bluetooth: Boolean, stable: Boolean, preferred: String,
-    onTransport: (Boolean) -> Unit, onBuffer: (Boolean) -> Unit, onOutput: () -> Unit,
+    status: Status, bluetooth: Boolean, stable: Boolean,
+    onTransport: (Boolean) -> Unit, onBuffer: (Boolean) -> Unit,
     onSettings: () -> Unit, onHelp: () -> Unit, onToggle: () -> Unit,
     batteryExempt: Boolean, onBatterySettings: () -> Unit,
+    onReset: () -> Unit = {}, onResumeAudio: () -> Unit = {},
+    rememberCode: Boolean = true, onRememberCode: (Boolean) -> Unit = {},
 ) {
     BoxWithConstraints(Modifier.fillMaxSize().background(Paper).safeDrawingPadding()) {
         val wide = maxWidth >= 760.dp
@@ -63,10 +65,10 @@ internal fun ReceiverScreen(
                 Spacer(Modifier.weight(1f))
                 TextButton(onClick = onHelp) { Text("连接指南", color = Teal) }
             }
-            val hero = @Composable { Monitor(status, bluetooth, stable, onToggle) }
+            val hero = @Composable { Monitor(status, bluetooth, stable, onToggle, onReset, onResumeAudio) }
             val controls = @Composable {
-                Controls(status, bluetooth, stable, preferred, onTransport, onBuffer, onOutput, onSettings,
-                    batteryExempt, onBatterySettings)
+                Controls(status, bluetooth, stable, onTransport, onBuffer, onSettings,
+                    batteryExempt, onBatterySettings, rememberCode, onRememberCode)
             }
             if (wide) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
@@ -82,13 +84,17 @@ internal fun ReceiverScreen(
 }
 
 @Composable
-private fun Monitor(status: Status, bluetooth: Boolean, stable: Boolean, toggle: () -> Unit) {
+private fun Monitor(
+    status: Status, bluetooth: Boolean, stable: Boolean, toggle: () -> Unit,
+    reset: () -> Unit, resumeAudio: () -> Unit,
+) {
     val playing = status.phase == Phase.PLAYING
     val waiting = status.phase == Phase.WAITING
     val label = when (status.phase) {
         Phase.IDLE -> "准备接收"
         Phase.STARTING -> "正在启动"
         Phase.WAITING -> "等待电脑连接"
+        Phase.STANDBY -> if (status.yielded) "已暂停接收" else "已连接"
         Phase.PLAYING -> if (status.paused) "暂时静音" else "正在接收"
     }
     Column(
@@ -105,20 +111,26 @@ private fun Monitor(status: Status, bluetooth: Boolean, stable: Boolean, toggle:
             Spacer(Modifier.weight(1f))
             Text(if (bluetooth) "蓝牙直连" else "局域网", fontSize = 13.sp, color = Mint)
         }
-        if (waiting && !bluetooth) {
-            Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
-                ConnectionField("本机地址", status.address)
-                Spacer(Modifier.height(12.dp))
-                ConnectionField("本次连接码", status.code.chunked(4).joinToString(" "))
+        if (!bluetooth && (waiting || !status.running) && status.code.isNotEmpty()) {
+            Column(Modifier.fillMaxWidth()) {
+                if (waiting) {
+                    Text("本机地址", color = Color(0xffbed6d5), fontSize = 13.sp)
+                    ConnectionField(status.address.ifBlank { "等待局域网" })
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("配对码", Modifier.weight(1f), color = Color(0xffbed6d5), fontSize = 13.sp)
+                    TextButton(onClick = reset) { Text("重置", color = Mint) }
+                }
+                ConnectionField(status.code.chunked(4).joinToString(" "))
             }
         } else {
             Wave(playing)
             Text(
                 when {
-                    playing -> "来自 ${status.peer}"
+                    playing || status.phase == Phase.STANDBY -> "来自 ${status.peer}"
                     waiting -> "本机 · ${status.address}"
                     bluetooth -> "通过蓝牙接收电脑声音"
-                    else -> "让电脑声音在耳机里播放"
+                    else -> "在本机播放电脑声音"
                 }, fontWeight = FontWeight.SemiBold, color = Color.White, fontSize = 20.sp,
                 textAlign = TextAlign.Center,
             )
@@ -128,13 +140,17 @@ private fun Monitor(status: Status, bluetooth: Boolean, stable: Boolean, toggle:
             playing && bluetooth -> "Opus  ·  48 kHz  ·  立体声"
             playing -> "PCM  ·  48 kHz  ·  立体声  ·  " + if (stable) "稳定" else "低延迟"
             waiting && bluetooth -> "在 ${status.peer} 上打开 PadEar，选择本机"
-            waiting -> "在 Windows 版 PadEar 中输入以上信息"
+            waiting -> "在电脑输入配对码，已配对的电脑可自动连接"
             bluetooth -> "先在蓝牙设置中与 Windows 电脑配对"
             else -> "请将两台设备连入同一局域网"
         }
         Text(hint, color = if (status.message.isEmpty() || waiting) Color(0xffbed6d5) else Color(0xffffd5a7),
             fontSize = 14.sp, lineHeight = 21.sp, textAlign = TextAlign.Center)
-        Spacer(Modifier.height(1.dp))
+        if (status.yielded) {
+            Button(onClick = resumeAudio, colors = ButtonDefaults.buttonColors(containerColor = Mint, contentColor = Ink)) {
+                Text("恢复接收")
+            }
+        }
         Button(
             onClick = toggle, modifier = Modifier.fillMaxWidth().heightIn(min = 54.dp),
             colors = ButtonDefaults.buttonColors(
@@ -152,8 +168,7 @@ private fun Monitor(status: Status, bluetooth: Boolean, stable: Boolean, toggle:
 }
 
 @Composable
-private fun ConnectionField(label: String, value: String) {
-    Text(label, color = Color(0xffbed6d5), fontSize = 13.sp)
+private fun ConnectionField(value: String) {
     Text(value, color = Mint, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold,
         fontSize = 23.sp, lineHeight = 31.sp)
 }
@@ -178,10 +193,11 @@ private fun Wave(playing: Boolean) {
 
 @Composable
 private fun Controls(
-    status: Status, bluetooth: Boolean, stable: Boolean, preferred: String,
+    status: Status, bluetooth: Boolean, stable: Boolean,
     onTransport: (Boolean) -> Unit, onBuffer: (Boolean) -> Unit,
-    onOutput: () -> Unit, onSettings: () -> Unit,
+    onSettings: () -> Unit,
     batteryExempt: Boolean, onBatterySettings: () -> Unit,
+    rememberCode: Boolean, onRememberCode: (Boolean) -> Unit,
 ) {
     val enabled = !status.running
     val volume by ReceiverService.volume.collectAsStateWithLifecycle()
@@ -190,6 +206,7 @@ private fun Controls(
         Text("传输方式", color = Ink, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
         Choice("局域网", "蓝牙直连", bluetooth, enabled, onTransport)
         if (!bluetooth) {
+            if (enabled) SettingSwitch("记住配对码", rememberCode, onRememberCode)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("播放缓冲", color = Muted, fontSize = 14.sp)
                 Spacer(Modifier.width(20.dp))
@@ -197,15 +214,17 @@ private fun Controls(
             }
         }
         HorizontalDivider(color = Color(0xffedf0ef))
-        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
-            .clickable(enabled = enabled, onClick = onOutput).heightIn(min = 52.dp),
-            verticalAlignment = Alignment.CenterVertically) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text(if (status.playingOn.isEmpty()) "播放到" else "实际输出", color = Muted, fontSize = 13.sp)
-                Text(status.playingOn.ifEmpty { preferred }, color = Ink, fontSize = 17.sp,
-                    fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (status.phase == Phase.PLAYING && status.playingOn.isNotBlank()) {
+                    Text("当前输出", color = Muted, fontSize = 13.sp)
+                    Text(status.playingOn, color = Ink, fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                } else {
+                    Text("输出设备跟随系统设置", color = Muted, fontSize = 14.sp)
+                }
             }
-            if (enabled) Text("更改  ›", color = Teal, fontSize = 14.sp)
+            TextButton(onClick = onSettings) { Text("蓝牙设置", color = Teal) }
         }
         Column {
             Row {
@@ -230,11 +249,6 @@ private fun Controls(
             }
             Text("设置  ›", color = Teal, fontSize = 14.sp)
         }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(if (enabled) "先连接耳机，再开始接收" else "停止接收后可更改播放设备",
-                Modifier.weight(1f), color = Muted, fontSize = 13.sp)
-            TextButton(onClick = onSettings) { Text("蓝牙设置", color = Teal) }
-        }
     }
 }
 
@@ -254,4 +268,45 @@ private fun Choice(first: String, second: String, right: Boolean, enabled: Boole
             }
         }
     }
+}
+
+@Composable
+private fun SettingSwitch(text: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(text, Modifier.weight(1f), color = Ink, fontSize = 15.sp)
+        Switch(checked = checked, onCheckedChange = onChange)
+    }
+}
+
+@Composable
+internal fun BackgroundDialog(
+    batteryExempt: Boolean, onBattery: () -> Unit, onDetails: () -> Unit,
+    autoStart: Boolean, onAutoStart: (Boolean) -> Unit,
+    overlay: Boolean, onOverlay: (Boolean) -> Unit, lastStop: String, onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss, containerColor = Color.White,
+        title = { Text("后台保活") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (lastStop.isNotEmpty()) {
+                    Text("上次停止 / 断开记录", color = Ink, fontWeight = FontWeight.Medium)
+                    Text(lastStop, color = Muted)
+                    HorizontalDivider()
+                }
+                if (batteryExempt) Text("已忽略电池优化", color = Teal)
+                else OutlinedButton(onClick = onBattery) { Text("申请忽略电池优化") }
+                Text("ColorOS 17 · 一加平板", fontWeight = FontWeight.Medium, color = Ink)
+                Text("1  打开应用详情 → 耗电管理，允许完全后台行为。\n" +
+                    "2  允许自启动。\n3  在最近任务中，点声桥卡片右上角锁定。", color = Muted)
+                OutlinedButton(onClick = onDetails) { Text("打开应用详情") }
+                HorizontalDivider()
+                SettingSwitch("打开应用时自动开始接收", autoStart, onAutoStart)
+                SettingSwitch("1px 透明窗强力保活", overlay, onOverlay)
+                Text("可选，默认关闭。仅接收期间生效，系统可能提示“正在其他应用上方显示”。",
+                    color = Muted, fontSize = 13.sp)
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("完成") } },
+    )
 }

@@ -9,27 +9,27 @@ import android.app.PendingIntent
 import android.app.Service
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
-import android.content.BroadcastReceiver
-import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.drawable.Icon
-import android.media.AudioDeviceCallback
-import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.os.Process
+import android.os.SystemClock
 import android.util.Log
 import java.io.BufferedInputStream
 import java.io.Closeable
@@ -40,7 +40,7 @@ import kotlin.concurrent.thread
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-internal enum class Phase { IDLE, STARTING, WAITING, PLAYING }
+internal enum class Phase { IDLE, STARTING, WAITING, STANDBY, PLAYING }
 internal data class Status(
     val phase: Phase = Phase.IDLE,
     val message: String = "",
@@ -50,8 +50,8 @@ internal data class Status(
     val playingOn: String = "",
     val bluetooth: Boolean = false,
     val stable: Boolean = false,
-    val deviceId: Int = 0,
     val paused: Boolean = false,
+    val yielded: Boolean = false,
 ) {
     val running get() = phase != Phase.IDLE
 }
@@ -59,7 +59,10 @@ internal data class Status(
 class ReceiverService : Service() {
     companion object {
         const val STOP = "dev.padear.audio.STOP"
-        const val DEVICE = "device"
+        const val RESUME = "dev.padear.audio.RESUME"
+        const val RESET = "dev.padear.audio.RESET"
+        const val OVERLAY = "dev.padear.audio.OVERLAY"
+        const val TEMP_CODE = "temporary_code"
         const val COMPUTER = "computer"
         const val STABLE = "stable"
         private const val CHANNEL = "audio"
@@ -74,69 +77,41 @@ class ReceiverService : Service() {
     private val main = Handler(Looper.getMainLooper())
     private val audio by lazy { getSystemService(AudioManager::class.java)!! }
     private val notifications by lazy { getSystemService(NotificationManager::class.java)!! }
+    private val prefs by lazy { Prefs(this) }
+    private val overlay by lazy { KeepAliveOverlay(this) }
     internal var localAddress = { getSystemService(ConnectivityManager::class.java)!!.lanAddress() }
+    internal var openLan = { code: String -> Lan(code = code) }
     private var media: MediaSession? = null
     private var current: Session? = null
-    private var routedId = 0
-    private val noisy = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) {
-            if (current != null) finish("耳机已断开，已停止接收")
-        }
-    }
-    private val devices = object : AudioDeviceCallback() {
-        override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>) {
-            val session = current ?: return
-            val status = state.value
-            val lost = removed.firstOrNull { device ->
-                if (status.deviceId != 0 || routedId != 0) {
-                    device.id != 0 && (device.id == status.deviceId || device.id == routedId)
-                } else {
-                    // Before the first stream, a system-selected headset has no routed ID yet.
-                    device.isSink && (device.route().bluetooth || device.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
-                        device.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES || device.type == AudioDeviceInfo.TYPE_USB_HEADSET)
-                }
-            }?.route() ?: return
-            if (lost.bluetooth) {
-                fun switchedProfile(): Boolean {
-                    val alternate = audio.outputs().firstOrNull { routeMatches(lost, it.route()) } ?: return false
-                    routedId = alternate.id
-                    return true
-                }
-                if (switchedProfile()) return
-                // Output mutes during a profile switch. Recheck even if the sender stops meanwhile.
-                if (status.phase == Phase.PLAYING && status.deviceId != 0) {
-                    main.postDelayed({
-                        if (current === session && !switchedProfile()) finish("选定的播放设备已断开")
-                    }, 2500)
-                    return
-                }
-            }
-            finish("选定的播放设备已断开")
-        }
-    }
 
     override fun onCreate() {
         super.onCreate()
         notifications.createNotificationChannel(
             NotificationChannel(CHANNEL, "音频接收", NotificationManager.IMPORTANCE_LOW)
         )
-        val filter = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(noisy, filter, RECEIVER_NOT_EXPORTED)
-        else registerReceiver(noisy, filter)
-        audio.registerAudioDeviceCallback(devices, main)
     }
 
     override fun onBind(intent: Intent?) = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action in listOf(RESUME, RESET, OVERLAY)) {
+            val session = current ?: run { stopSelf(startId); return START_NOT_STICKY }
+            when (intent?.action) {
+                RESUME -> session.yieldOutput(false)
+                RESET -> session.resetCode()
+                OVERLAY -> overlay.update(prefs.overlay)
+            }
+            return START_NOT_STICKY
+        }
         if (intent == null || intent.action == STOP) {
             finish("")
         } else if (current == null) {
+            prefs.detectInterrupted(false)
+            prefs.started()
             val computer = intent.getStringExtra(COMPUTER)
             val config = Status(
                 phase = Phase.STARTING, bluetooth = computer != null,
                 stable = intent.getBooleanExtra(STABLE, false),
-                deviceId = intent.getIntExtra(DEVICE, 0),
             )
             state.value = config
             try {
@@ -144,16 +119,25 @@ class ReceiverService : Service() {
                 media = player
                 player.setCallback(object : MediaSession.Callback() {
                     override fun onStop() { if (media === player) finish("") }
-                    override fun onPause() = onStop()
+                    override fun onPause() { if (media === player) current?.yieldOutput(true) }
+                    override fun onPlay() { if (media === player) current?.yieldOutput(false) }
                 }, main)
                 updateMedia("正在准备接收")
                 player.isActive = true
                 val notice = notification("正在准备接收")
                 if (Build.VERSION.SDK_INT >= 29) {
-                    startForeground(NOTICE, notice, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+                    var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                    if (Build.VERSION.SDK_INT >= 34) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                    startForeground(NOTICE, notice, types)
                 } else startForeground(NOTICE, notice)
-                val session = Session(config, computer)
+                overlay.update(prefs.overlay)
+                val code = when {
+                    computer != null -> ""
+                    flags and START_FLAG_REDELIVERY != 0 -> prefs.pairingCode()
+                    else -> intent.getStringExtra(TEMP_CODE) ?: prefs.pairingCode()
+                }
+                val session = Session(config, computer, code)
                 current = session
                 thread(name = "PadEar receiver") { session.run() }
             } catch (e: Exception) {
@@ -168,12 +152,12 @@ class ReceiverService : Service() {
         val player = media ?: return
         val status = state.value
         val playback = when {
+            status.phase == Phase.STANDBY || status.paused -> PlaybackState.STATE_PAUSED
             status.phase != Phase.PLAYING -> PlaybackState.STATE_BUFFERING
-            status.paused -> PlaybackState.STATE_PAUSED
             else -> PlaybackState.STATE_PLAYING
         }
         player.setPlaybackState(PlaybackState.Builder()
-            .setActions(PlaybackState.ACTION_STOP or PlaybackState.ACTION_PAUSE)
+            .setActions(PlaybackState.ACTION_STOP or PlaybackState.ACTION_PAUSE or PlaybackState.ACTION_PLAY)
             .setState(playback, PlaybackState.PLAYBACK_POSITION_UNKNOWN,
                 if (playback == PlaybackState.STATE_PLAYING) 1f else 0f)
             .build())
@@ -222,8 +206,9 @@ class ReceiverService : Service() {
     private fun finish(message: String) {
         current?.close()
         current = null
+        overlay.remove()
+        prefs.stopped(message.ifEmpty { "已停止接收" })
         releaseMedia()
-        routedId = 0
         state.value = Status(message = message)
         levels.value = List(40) { 0f }
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -231,21 +216,29 @@ class ReceiverService : Service() {
     }
 
     override fun onDestroy() {
-        unregisterReceiver(noisy)
-        audio.unregisterAudioDeviceCallback(devices)
-        if (current != null) finish("") else releaseMedia()
+        if (current != null) finish("系统已结束接收，请检查后台保活设置") else releaseMedia()
         super.onDestroy()
     }
 
-    private inner class Session(val config: Status, val computer: String?) : Closeable {
+    private inner class Session(val config: Status, val computer: String?, @Volatile var code: String) : Closeable {
         private val closed = AtomicBoolean(false)
         private val sockets = mutableListOf<Closeable>()
         private val packets = LivePackets(config.bluetooth, config.stable)
-        private var playback: Playback? = null
-        private var preferred: AudioRoute? = null
+        @Volatile private var playback: Playback? = null
+        @Volatile private var listener: Lan? = null
+        @Volatile private var yielded = false
+        @Volatile private var retryOutputAt = 0L
+        private var peer = ""
 
         private fun post(action: () -> Unit) {
             main.post { if (current === this) action() }
+        }
+
+        fun resetCode() {
+            if (computer != null || state.value.phase != Phase.WAITING) return
+            code = prefs.resetCode()
+            state.value = state.value.copy(code = code, message = "配对码已重置，请在电脑端重新配对")
+            listener?.close()
         }
 
         @Synchronized private fun <T : Closeable> own(socket: T): T {
@@ -274,11 +267,6 @@ class ReceiverService : Service() {
                     .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PadEar:audio")
                 wake.acquire()
                 try {
-                    if (config.deviceId != 0) {
-                        preferred = checkNotNull(audio.outputs().find { it.id == config.deviceId }) {
-                            "指定的播放设备已断开"
-                        }.route()
-                    }
                     if (computer == null) network() else bluetooth(computer)
                 } finally {
                     wake.release()
@@ -288,8 +276,7 @@ class ReceiverService : Service() {
                     Log.w("PadEar", "Receiver stopped", e)
                     result = when (e) {
                         is IllegalStateException -> e.message ?: "无法启动接收"
-                        is SecurityException -> "缺少权限，请检查附近设备权限"
-                        is java.net.BindException -> "端口被占用，请稍后重试"
+                        is SecurityException -> if (computer == null) "请允许声桥访问本地网络" else "请允许访问附近设备"
                         else -> "连接已断开，请重新开始接收"
                     }
                 }
@@ -299,43 +286,110 @@ class ReceiverService : Service() {
             }
         }
 
+        private fun currentIp() = try { localAddress()?.hostAddress.orEmpty() }
+            catch (_: IOException) { "" }
+
         private fun waiting(ready: Status, reconnect: Boolean) = post {
+            if (!ready.bluetooth && ready.code != code) return@post
             val message = if (reconnect) "电脑已断开，等待重新连接" else ""
-            state.value = ready.copy(message = message)
+            if (reconnect) prefs.record("电脑已断开或连接超时")
+            state.value = ready.copy(message = message,
+                address = if (ready.bluetooth) ready.address else currentIp())
             levels.value = List(40) { 0f }
+            waitingNotice()
+        }
+
+        private fun waitingNotice() {
+            val ready = state.value
             updateNotice(when {
-                reconnect -> message
-                ready.bluetooth -> "等待 ${ready.peer} 通过蓝牙连接"
-                else -> "等待局域网连接 · ${ready.address}"
+                ready.bluetooth -> "等待 " + ready.peer + " 通过蓝牙连接"
+                ready.address.isBlank() -> "等待 Wi-Fi、有线局域网或热点"
+                ready.message.isNotEmpty() -> ready.message
+                else -> "等待局域网连接 · " + ready.address
             })
+        }
+
+        private val networkChanges = object : ConnectivityManager.NetworkCallback() {
+            private fun refresh() = post {
+                val ip = currentIp()
+                if (ip != state.value.address) {
+                    state.value = state.value.copy(address = ip)
+                    if (state.value.phase == Phase.WAITING) waitingNotice()
+                }
+            }
+            override fun onAvailable(network: Network) = refresh()
+            override fun onLost(network: Network) = refresh()
+            override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) = refresh()
         }
 
         @Suppress("DEPRECATION")
         private fun network() {
-            val ip = checkNotNull(localAddress()) { "请连接同一 Wi-Fi、有线局域网或开启热点" }
-            val lan = own(Lan(ip))
-            val ready = config.copy(phase = Phase.WAITING, address = ip.hostAddress!!, code = lan.code)
+            val cm = getSystemService(ConnectivityManager::class.java)!!
+            val request = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build()
             val wifi = applicationContext.getSystemService(WifiManager::class.java)
             val mode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY
                 else WifiManager.WIFI_MODE_FULL_HIGH_PERF
             val lock = wifi?.createWifiLock(mode, "PadEar:stream")
+            val multicast = wifi?.createMulticastLock("PadEar:discovery")
             try {
                 try { lock?.acquire() } catch (e: RuntimeException) {
                     Log.w("PadEar", "Wi-Fi lock unavailable", e)
                 }
-                waiting(ready, false)
+                try { multicast?.acquire() } catch (e: RuntimeException) {
+                    Log.w("PadEar", "Multicast lock unavailable", e)
+                }
+                try { cm.registerNetworkCallback(request, networkChanges, main) }
+                catch (e: RuntimeException) { Log.w("PadEar", "Address updates unavailable", e) }
                 while (!closed.get()) {
+                    val pairing = code
                     try {
-                        lan.listen(::play, packets::add)
+                        listen(pairing)
+                    } catch (e: IOException) {
+                        if (closed.get()) break
+                        if (pairing != code) continue
+                        post {
+                            prefs.record("局域网暂时不可用，正在重新监听")
+                            state.value = config.copy(phase = Phase.WAITING, code = code,
+                                address = currentIp(), message = "网络波动，正在重新监听")
+                            levels.value = List(40) { 0f }
+                            waitingNotice()
+                        }
+                        Thread.sleep(750)
+                    }
+                }
+            } finally {
+                if (multicast?.isHeld == true) multicast.release()
+                if (lock?.isHeld == true) lock.release()
+                try { cm.unregisterNetworkCallback(networkChanges) }
+                catch (_: IllegalArgumentException) { /* Registration failed or was already removed. */ }
+            }
+        }
+
+        private fun listen(pairing: String) {
+            val lan = own(openLan(pairing))
+            listener = lan
+            try {
+                val ready = config.copy(phase = Phase.WAITING, code = pairing)
+                var reconnect = false
+                while (!closed.get() && pairing == code) {
+                    waiting(ready, reconnect)
+                    try {
+                        lan.listen({ name -> if (pairing == code) connected(name) },
+                            { frame -> if (pairing == code) audioFrame(frame) }, ::idle)
                     } finally {
                         stopStream()
                     }
-                    if (closed.get()) break
+                    if (closed.get() || pairing != code) break
                     lan.reset()
-                    waiting(ready, true)
+                    reconnect = true
                 }
             } finally {
-                if (lock?.isHeld == true) lock.release()
+                listener = null
+                synchronized(this) { sockets.remove(lan) }
+                lan.close()
             }
         }
 
@@ -364,9 +418,12 @@ class ReceiverService : Service() {
                     } finally {
                         main.removeCallbacks(timeout)
                     }
-                    play(name)
+                    connected(name)
                     client.outputStream.write(Stream.ready)
-                    while (!closed.get()) packets.add(Stream.readPacket(input))
+                    while (!closed.get()) {
+                        val packet = Stream.readPacket(input)
+                        if (packet.isEmpty()) idle() else audioFrame(packet)
+                    }
                 } catch (_: IOException) {
                     // Only the accepted connection ended. The RFCOMM server remains open.
                 } finally {
@@ -378,15 +435,61 @@ class ReceiverService : Service() {
             }
         }
 
-        private fun play(name: String) {
-            val stream = Playback(name)
-            playback = stream
-            stream.start()
+        private fun connected(name: String) {
+            peer = name
+            yielded = false
+            post { standby() }
+        }
+
+        private fun standby(
+            text: String = if (yielded) "其他应用正在播放，已暂停接收" else "已连接 · 电脑静音中（已释放音频通道）",
+        ) {
+            levels.value = List(40) { 0f }
+            state.value = state.value.copy(phase = Phase.STANDBY, peer = peer, playingOn = "",
+                yielded = yielded, paused = false, message = text)
+            updateNotice(text)
+        }
+
+        // Media controls and focus callbacks run on main. Only the receiver thread joins a worker.
+        fun yieldOutput(pause: Boolean) {
+            if (state.value.phase != Phase.PLAYING && state.value.phase != Phase.STANDBY) return
+            if (pause == yielded) return
+            yielded = pause
+            if (pause) {
+                playback?.deactivate()
+                packets.clear()
+            }
+            standby()
+        }
+
+        private fun idle() {
+            if (playback == null && !yielded) return
+            stopStream()
+            yielded = false
+            post { standby() }
+        }
+
+        private fun audioFrame(packet: ByteArray) {
+            if (yielded || closed.get()) return
+            if (playback?.active() != true) {
+                if (SystemClock.elapsedRealtime() < retryOutputAt) return
+                stopStream()
+                val stream = Playback(peer)
+                playback = stream
+                if (!stream.start()) {
+                    playback = null
+                    yielded = true
+                    post { standby() }
+                    return
+                }
+            }
+            if (!yielded) packets.add(packet)
         }
 
         private fun stopStream() {
             playback?.stop()
             playback = null
+            retryOutputAt = 0L
             packets.clear()
         }
 
@@ -398,12 +501,12 @@ class ReceiverService : Service() {
                 .setAudioAttributes(mediaAttributes)
                 .setOnAudioFocusChangeListener(::focusChanged, main).build()
 
-            private fun active() = streamActive && !closed.get()
+            fun active() = streamActive && !closed.get() && !yielded
 
             private fun focusChanged(change: Int) {
-                if (current !== this@Session || !active()) return
+                if (current !== this@Session || playback !== this || !active()) return
                 duck = when (change) {
-                    AudioManager.AUDIOFOCUS_LOSS -> return finish("其他应用正在播放，接收已停止")
+                    AudioManager.AUDIOFOCUS_LOSS -> return yieldOutput(true)
                     AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> 0f
                     AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> 0.2f
                     AudioManager.AUDIOFOCUS_GAIN -> 1f
@@ -413,51 +516,52 @@ class ReceiverService : Service() {
             }
 
             private fun showPlaying() {
-                state.value = state.value.copy(phase = Phase.PLAYING, peer = name, paused = duck == 0f, message = "")
+                state.value = state.value.copy(phase = Phase.PLAYING, peer = name, paused = duck == 0f, yielded = false, message = "")
                 updateNotice(if (duck == 0f) "暂时静音 · $name" else "正在接收 · $name")
             }
 
-            fun start() {
-                check(audio.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
-                    "未获得音频焦点，请结束通话后重试"
-                }
+            fun start(): Boolean {
+                val granted = try { audio.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED }
+                    catch (_: RuntimeException) { false }
+                if (!granted) return false
                 worker = thread(name = "PadEar output") {
                     try {
+                        if (!active()) return@thread
                         Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
-                        val device = preferred?.let { target ->
-                            val outputs = audio.outputs()
-                            outputs.find { it.id == target.id && it.type == target.type }
-                                ?: outputs.find { routeMatches(target, it.route()) }
-                                ?: throw PlaybackError("指定的播放设备已断开")
-                        }
-                        Output(::active, { volume.value * duck }, ::report).use { output ->
-                            output.start(device, config.bluetooth, config.stable)
+                        Output(::active, { volume.value * duck }, ::reportRoute, ::reportPeak).use { output ->
+                            output.start(config.bluetooth, config.stable)
                             post { if (active()) showPlaying() }
                             while (active()) packets.next()?.let(output::play)
                         }
                     } catch (e: Exception) {
-                        Log.w("PadEar", "Playback failed", e)
-                        val hint = (e as? PlaybackError)?.message
-                        post { finish(hint ?: "播放失败，请检查耳机连接和系统媒体输出") }
-                        this@Session.close()
+                        if (!active()) return@thread
+                        // Android can invalidate a track during a device change. Retry only the local
+                        // output on subsequent audio, keeping the encrypted session and its ACKs alive.
+                        Log.w("PadEar", "Media output unavailable, will retry", e)
+                        retryOutputAt = SystemClock.elapsedRealtime() + 500
+                        deactivate()
+                        post {
+                            if (playback === this && !yielded) standby("系统媒体输出暂不可用，正在重试")
+                        }
                     } finally {
                         audio.abandonAudioFocusRequest(focus)
                     }
                 }
+                return true
             }
 
-            private fun report(routed: AudioDeviceInfo?, peak: Float) {
-                val label = routed?.label().orEmpty()
-                post {
-                    if (!active()) return@post
-                    routedId = routed?.id ?: 0
-                    if (state.value.playingOn != label) state.value = state.value.copy(playingOn = label)
-                    levels.value = levels.value.drop(1) + peak
-                }
+            private fun reportRoute(label: String) = post {
+                if (active()) state.value = state.value.copy(playingOn = label)
             }
+
+            private fun reportPeak(peak: Float) = post {
+                if (active()) levels.value = levels.value.drop(1) + peak
+            }
+
+            fun deactivate() { streamActive = false }
 
             fun stop() {
-                streamActive = false
+                deactivate()
                 worker?.join()
             }
         }

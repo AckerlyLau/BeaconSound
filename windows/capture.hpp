@@ -90,6 +90,26 @@ inline void tone(Frame& frame, int segment) {
     }
 }
 
+// A silent login never opens the tablet's audio channel. After sound, tolerate short pauses.
+class SilenceGate {
+    Clock::time_point holdUntil{}, nextHeartbeat{};
+public:
+    enum Action { Audio, Heartbeat, Wait };
+    bool sleeping = false;
+
+    Action step(Clock::time_point now, int maximum, bool testing) {
+        if (maximum >= 16 || testing) holdUntil = now + 4s;
+        if (now < holdUntil) {
+            sleeping = false;
+            return Audio;
+        }
+        if (sleeping && now < nextHeartbeat) return Wait;
+        sleeping = true;
+        nextHeartbeat = now + 1s;
+        return Heartbeat;
+    }
+};
+
 class Loopback {
     ComPtr<IAudioClient> client;
     ComPtr<IAudioCaptureClient> capture;
@@ -115,7 +135,9 @@ public:
     }
 
     void stream(Sender& sender, std::atomic_bool& cancel, std::atomic_bool& test,
-                std::atomic_int& peak) {
+                std::atomic_int& peak, bool idleRelease, void (*idleChanged)(bool)) {
+        SilenceGate gate;
+        idleRelease = idleRelease && sender.supportsIdle();
         checkAudio(client->Start(), L"启动音频采集失败");
         timeBeginPeriod(1);
         struct Timer { ~Timer() { timeEndPeriod(1); } } timer;
@@ -124,10 +146,18 @@ public:
         int testSegment = 200;
         auto sendOne = [&](Frame frame) {
             if (test.exchange(false)) testSegment = 0;
-            if (testSegment < 200) tone(frame, testSegment++);
+            const bool testing = testSegment < 200;
+            if (testing) tone(frame, testSegment++);
             int maximum = 0;
             for (short value : frame) maximum = std::max(maximum, std::abs(int(value)));
             peak.store(maximum);
+            if (idleRelease) {
+                bool wasIdle = gate.sleeping;
+                auto action = gate.step(Clock::now(), maximum, testing);
+                if (wasIdle != gate.sleeping) idleChanged(gate.sleeping);
+                if (action == SilenceGate::Heartbeat) return sender.idle();
+                if (action == SilenceGate::Wait) return sender.pollIdle();
+            }
             sender.push(frame);
         };
         std::vector<Frame> frames;

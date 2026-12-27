@@ -11,14 +11,15 @@ import org.junit.Test
 class AudioTest {
     @Test fun readsFragmentedStreamAndRejectsTruncation() {
         val input = DataInputStream(object : ByteArrayInputStream(
-            "PEA1".toByteArray() + byteArrayOf(0, 3, 1, 2, 3, 0, 2, 4)
+            "PEA1".toByteArray() + byteArrayOf(0, 0, 0, 3, 1, 2, 3, 0, 2, 4)
         ) {
             override fun read(b: ByteArray, off: Int, len: Int): Int = super.read(b, off, minOf(1, len))
         })
         Stream.readHello(input)
+        assertArrayEquals(ByteArray(0), Stream.readPacket(input))
         assertArrayEquals(byteArrayOf(1, 2, 3), Stream.readPacket(input))
         assertThrows(IOException::class.java) { Stream.readPacket(input) }
-        for (bytes in listOf(byteArrayOf(0, 0), byteArrayOf(4, -4), byteArrayOf(-1, -1))) {
+        for (bytes in listOf(byteArrayOf(4, -4), byteArrayOf(-1, -1))) {
             assertThrows(IOException::class.java) { Stream.readPacket(DataInputStream(bytes.inputStream())) }
         }
         assertThrows(IOException::class.java) { Stream.readHello(DataInputStream("PEA0".byteInputStream())) }

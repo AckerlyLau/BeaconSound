@@ -5,8 +5,6 @@ import android.annotation.SuppressLint
 import android.bluetooth.BluetoothManager
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.media.AudioDeviceCallback
-import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
@@ -26,7 +24,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
@@ -34,45 +31,62 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 
 class MainActivity : ComponentActivity() {
-    private val audio by lazy { getSystemService(AudioManager::class.java)!! }
-    private var outputs by mutableStateOf<List<AudioDeviceInfo>>(emptyList())
+    private val prefs by lazy { Prefs(this) }
+    private var overlayEnabled by mutableStateOf(false)
+    private var requestingOverlay = false
     private var batteryExempt by mutableStateOf(false)
-    private val devices = object : AudioDeviceCallback() {
-        override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>) { outputs = audio.outputs() }
-        override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>) { outputs = audio.outputs() }
-    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         volumeControlStream = AudioManager.STREAM_MUSIC
+        val interrupted = prefs.detectInterrupted(ReceiverService.status.value.running)
         setContent {
             MaterialTheme(colorScheme = lightColorScheme(primary = Teal, surface = Color.White)) {
-                App()
+                App(savedInstanceState == null || interrupted, interrupted)
             }
         }
     }
 
-    override fun onStart() {
-        super.onStart()
-        outputs = audio.outputs()
-        audio.registerAudioDeviceCallback(devices, null)
-    }
-
     override fun onResume() {
         super.onResume()
+        val allowed = Settings.canDrawOverlays(this)
+        updateOverlay(allowed && (prefs.overlay || requestingOverlay))
+        requestingOverlay = false
         batteryExempt = getSystemService(PowerManager::class.java)!!.isIgnoringBatteryOptimizations(packageName)
-    }
-
-    override fun onStop() {
-        audio.unregisterAudioDeviceCallback(devices)
-        super.onStop()
     }
 
     private fun toast(message: String) = Toast.makeText(this, message, Toast.LENGTH_LONG).show()
     private fun settings() {
         try { startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) }
         catch (_: Exception) { toast("请在系统设置中打开蓝牙") }
+    }
+
+    private fun control(action: String) {
+        startService(Intent(this, ReceiverService::class.java).setAction(action))
+    }
+
+    private fun appDetails() {
+        try { startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null))) }
+        catch (_: RuntimeException) { toast("请在系统设置中打开声桥应用详情") }
+    }
+
+    private fun updateOverlay(enabled: Boolean) {
+        overlayEnabled = enabled
+        if (prefs.overlay == enabled) return
+        prefs.overlay = enabled
+        if (ReceiverService.status.value.running) control(ReceiverService.OVERLAY)
+    }
+
+    private fun changeOverlay(enabled: Boolean) {
+        if (!enabled || Settings.canDrawOverlays(this)) return updateOverlay(enabled)
+        try {
+            requestingOverlay = true
+            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.fromParts("package", packageName, null)))
+        } catch (_: RuntimeException) {
+            requestingOverlay = false
+            toast("请在系统设置中允许声桥显示在其他应用上层")
+        }
     }
 
     @SuppressLint("BatteryLife")
@@ -107,26 +121,24 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun App() {
+    private fun App(opened: Boolean, interrupted: Boolean) {
         val status by ReceiverService.status.collectAsStateWithLifecycle()
         var bluetooth by rememberSaveable { mutableStateOf(status.bluetooth) }
         var stable by rememberSaveable { mutableStateOf(status.stable) }
-        var selected by rememberSaveable { mutableIntStateOf(status.deviceId) }
         var dialog by rememberSaveable { mutableStateOf("") }
+        var rememberCode by remember { mutableStateOf(prefs.rememberCode) }
+        var autoStart by remember { mutableStateOf(prefs.autoStart) }
         var paired by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
-        val preferred = outputs.firstOrNull { it.id == selected }
         val active = status.running
+        var idleCode by remember(active, rememberCode) {
+            mutableStateOf(if (active) "" else prefs.pairingCode())
+        }
 
         fun start(computer: String? = null) {
-            if (selected != 0 && preferred == null) {
-                toast("之前选定的播放设备已断开，请重新选择")
-                dialog = "outputs"
-                return
-            }
             val service = Intent(this, ReceiverService::class.java)
                 .putExtra(ReceiverService.STABLE, stable)
-                .putExtra(ReceiverService.DEVICE, selected)
             if (computer != null) service.putExtra(ReceiverService.COMPUTER, computer)
+            else if (!rememberCode) service.putExtra(ReceiverService.TEMP_CODE, idleCode)
             try {
                 startForegroundService(service)
             } catch (_: RuntimeException) {
@@ -134,11 +146,20 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        fun localAllowed() = Build.VERSION.SDK_INT < 37 ||
+            checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED
+
+        LaunchedEffect(Unit) {
+            if (interrupted) dialog = "background"
+            if (opened && autoStart && !active && localAllowed()) {
+                bluetooth = false
+                start()
+            }
+        }
+
         fun chooseSource() {
             if (!bluetooth) {
-                if (Build.VERSION.SDK_INT >= 37 &&
-                    checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED
-                ) toast("请在系统应用设置中允许声桥访问本地网络")
+                if (!localAllowed()) toast("请在系统应用设置中允许声桥访问本地网络")
                 else start()
             } else if (Build.VERSION.SDK_INT >= 31 &&
                 checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
@@ -153,7 +174,7 @@ class MainActivity : ComponentActivity() {
         }
         fun toggle() {
             if (active) {
-                startService(Intent(this, ReceiverService::class.java).setAction(ReceiverService.STOP))
+                control(ReceiverService.STOP)
                 return
             }
             val permissions = buildList {
@@ -165,51 +186,46 @@ class MainActivity : ComponentActivity() {
         }
 
         ReceiverScreen(
-            status, bluetooth, stable,
-            if (selected == 0) "跟随系统" else preferred?.label() ?: "设备已断开",
+            if (active) status else status.copy(code = idleCode), bluetooth, stable,
             onTransport = { bluetooth = it }, onBuffer = { stable = it },
-            onOutput = { dialog = "outputs" }, onSettings = ::settings,
+            onSettings = ::settings,
             onHelp = { dialog = "help" }, onToggle = ::toggle,
-            batteryExempt = batteryExempt, onBatterySettings = ::batterySettings,
+            batteryExempt = batteryExempt, onBatterySettings = { dialog = "background" },
+            onReset = { if (active) control(ReceiverService.RESET) else idleCode = prefs.resetCode() },
+            onResumeAudio = { control(ReceiverService.RESUME) },
+            rememberCode = rememberCode, onRememberCode = { prefs.rememberCode = it; rememberCode = it },
         )
 
-        if (dialog.isNotEmpty()) {
+        if (dialog == "background") {
+            BackgroundDialog(batteryExempt, ::batterySettings, ::appDetails, autoStart,
+                { prefs.autoStart = it; autoStart = it }, overlayEnabled, ::changeOverlay,
+                prefs.lastStop, onDismiss = { dialog = "" })
+        } else if (dialog.isNotEmpty()) {
             val help = dialog == "help"
-            val output = dialog == "outputs"
             AlertDialog(
                 onDismissRequest = { dialog = "" },
                 containerColor = Color.White,
-                title = { Text(when { help -> "连接指南"; output -> "优先播放设备"; else -> "选择已配对的电脑" }) },
+                title = { Text(if (help) "连接指南" else "选择已配对的电脑") },
                 text = {
                     Column(Modifier.verticalScroll(rememberScrollState())) {
-                        when {
-                            help -> Text(
-                                "1   在安卓系统中连接耳机，确认它能播放媒体声音。\n\n" +
+                        if (help) {
+                            Text(
+                                "1   声音跟随本机系统媒体输出。可以随时切换耳机或扬声器，电脑连接会保持。\n\n" +
                                 "2   电脑与本机连入同一局域网，点「开始接收」。\n\n" +
-                                "3   在 Windows 打开 PadEar.exe，输入这里显示的地址和连接码，点「开始发送」。\n\n" +
-                                "电脑停止发送后，本机会继续等待，连接码仍然有效。不再使用时请点「停止接收」以节省电量。\n\n" +
-                                "电脑会同时播放当前默认输出的声音。如遇卡顿，可停止接收后改为「稳定」。\n\n" +
+                                "3   在 Windows 打开 PadEar.exe，输入配对码，点「开始发送」。无法自动发现时再填本机地址。\n\n" +
+                                "电脑停止发送后，本机会继续等待，配对码仍然有效。不再使用时请点「停止接收」以节省电量。\n\n" +
+                                "两端记住配对码后可自动重连。重置配对码会让旧电脑失效。电脑无声时可自动释放音频通道。\n\n" +
                                 "没有局域网时，可先将电脑和本机蓝牙配对，再在两端选择「蓝牙直连」。",
                                 lineHeight = 23.sp,
                             )
-                            output -> {
-                                Option("跟随系统", selected == 0) { selected = 0; dialog = "" }
-                                outputs.forEach { device ->
-                                    Option(device.label(), selected == device.id) {
-                                        selected = device.id
-                                        dialog = ""
-                                    }
-                                }
-                                Text("系统决定最终播放位置。接收中可查看实际输出。", color = Muted, fontSize = 13.sp)
-                            }
-                            else -> {
-                                if (paired.isEmpty()) Text("请先去蓝牙设置与电脑配对，返回后再次开始接收。")
-                                paired.forEach { (name, mac) ->
-                                    Option("$name  ·  ${mac.takeLast(5)}", false) {
+                        } else {
+                            if (paired.isEmpty()) Text("请先去蓝牙设置与电脑配对，返回后再次开始接收。")
+                            paired.forEach { (name, mac) ->
+                                Text("$name  ·  ${mac.takeLast(5)}", color = Ink, fontSize = 16.sp,
+                                    modifier = Modifier.fillMaxWidth().clickable {
                                         dialog = ""
                                         start(mac)
-                                    }
-                                }
+                                    }.padding(vertical = 15.dp))
                             }
                         }
                     }
@@ -218,16 +234,5 @@ class MainActivity : ComponentActivity() {
                 dismissButton = { TextButton(onClick = { dialog = ""; settings() }) { Text("蓝牙设置") } },
             )
         }
-    }
-}
-
-@Composable
-private fun Option(title: String, selected: Boolean, onClick: () -> Unit) {
-    Row(
-        Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 15.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(title, Modifier.weight(1f), color = if (selected) Teal else Ink, fontSize = 16.sp)
-        if (selected) Text("已选", color = Teal)
     }
 }

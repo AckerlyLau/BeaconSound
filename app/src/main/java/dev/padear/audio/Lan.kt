@@ -10,9 +10,11 @@ import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.GeneralSecurityException
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.TreeMap
 import javax.crypto.Cipher
+import javax.crypto.Mac
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
@@ -23,8 +25,17 @@ internal const val PCM_SIZE = 240 * 2 * 2 // 5 ms, 48 kHz stereo, signed 16-bit 
 private const val ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 private val random = SecureRandom()
 private val query = "PEQ1".toByteArray()
+private val discovery = "PED1".toByteArray()
 private val play = "PLAY".toByteArray()
 private val stop = "STOP".toByteArray()
+private val idle = "IDLE".toByteArray()
+
+internal fun newPairingCode() = String(CharArray(12) { ALPHABET[random.nextInt(ALPHABET.length)] })
+
+internal fun discoverTag(code: String): ByteArray = Mac.getInstance("HmacSHA256").run {
+    init(SecretKeySpec(code.toByteArray(), algorithm))
+    doFinal("PadEar-Discover-v1".toByteArray()).copyOf(16)
+}
 
 internal class SessionKey(pass: String, salt: ByteArray) {
     private val secret = SecretKeySpec(
@@ -67,6 +78,18 @@ internal class PcmWindow(private val emit: (ByteArray) -> Unit) {
         previous = seq
         early.clear()
         lastFrame = null
+    }
+
+    fun idle(seq: Int, now: Long, onIdle: () -> Unit) {
+        // A wake-up PCM frame can overtake the last heartbeat. Keep it on the new side of the gap.
+        val wake = if (early.isNotEmpty() && early.lastKey() > seq) {
+            val newer = early.tailMap(seq)
+            TreeMap(newer).also { newer.clear() }
+        } else null
+        flush()
+        probe(seq)
+        onIdle()
+        wake?.forEach { (number, pcm) -> add(number, pcm, now) }
     }
 
     fun add(seq: Int, pcm: ByteArray, now: Long) {
@@ -124,15 +147,16 @@ internal class PcmWindow(private val emit: (ByteArray) -> Unit) {
 }
 
 /** The code belongs to the listener. Each connection gets a fresh key and sequence space. */
-internal class Lan(address: InetAddress, port: Int = PORT) : Closeable {
-    val code = String(CharArray(12) { ALPHABET[random.nextInt(ALPHABET.length)] })
+internal class Lan(address: InetAddress? = null, port: Int = PORT, val code: String = newPairingCode()) : Closeable {
+    private val tag = discoverTag(code)
     private class Credentials(code: String) {
         private val salt = ByteArray(16).also(random::nextBytes)
         val announcement = "PES1".toByteArray() + salt
         val key = SessionKey(code, salt)
     }
     private var credentials = Credentials(code)
-    private val socket = DatagramSocket(InetSocketAddress(address, port)).apply { soTimeout = 400 }
+    private val socket = DatagramSocket(if (address == null) InetSocketAddress(port)
+        else InetSocketAddress(address, port)).apply { soTimeout = 400 }
     val localPort: Int get() = socket.localPort
 
     fun reset() {
@@ -140,7 +164,7 @@ internal class Lan(address: InetAddress, port: Int = PORT) : Closeable {
     }
 
     /** Blocking network loop. No call into the audio driver is made on this thread. */
-    fun listen(onConnect: (String) -> Unit, onFrame: (ByteArray) -> Unit) {
+    fun listen(onConnect: (String) -> Unit, onFrame: (ByteArray) -> Unit, onIdle: () -> Unit = {}) {
         // One extra byte distinguishes an oversized, truncated datagram from a valid frame.
         val bytes = ByteArray(PCM_SIZE + 29)
         val packet = DatagramPacket(bytes, bytes.size)
@@ -151,7 +175,7 @@ internal class Lan(address: InetAddress, port: Int = PORT) : Closeable {
         var lastAckedSeq = 0
         var timeout = socket.soTimeout
         var lastAnnouncement = 0L
-        while (!socket.isClosed) {
+        while (true) {
             val now = System.nanoTime()
             if (peer != null && now - lastData >= 4_000_000_000L) return
             val nextTimeout = window.timeoutMs(now)
@@ -167,10 +191,14 @@ internal class Lan(address: InetAddress, port: Int = PORT) : Closeable {
             }
             val source = packet.socketAddress
             if (peer != null && peer != source) continue
-            if (packet.length == 4 && peer == null && bytes.copyOf(4).contentEquals(query)) {
-                if (lastAnnouncement == 0L || now - lastAnnouncement > 100_000_000L) {
+            if (peer == null && (packet.length == 4 || packet.length == 20)) {
+                val valid = if (packet.length == 4) bytes.copyOf(4).contentEquals(query)
+                    else bytes.copyOf(4).contentEquals(discovery) &&
+                        MessageDigest.isEqual(tag, bytes.copyOfRange(4, 20))
+                val received = System.nanoTime()
+                if (valid && (lastAnnouncement == 0L || received - lastAnnouncement >= 100_000_000L)) {
                     send(credentials.announcement, source)
-                    lastAnnouncement = now
+                    lastAnnouncement = received
                 }
                 continue
             }
@@ -192,13 +220,18 @@ internal class Lan(address: InetAddress, port: Int = PORT) : Closeable {
                 window.flush()
                 return
             }
-            if (!probe && clear.size != PCM_SIZE) continue
+            val sleeping = clear.contentEquals(idle)
+            if (!probe && !sleeping && clear.size != PCM_SIZE) continue
             lastData = System.nanoTime()
-            if (probe || seq - lastAckedSeq >= 40) {
+            if (probe || sleeping || seq - lastAckedSeq >= 40) {
                 send(credentials.key.acknowledge(prefix, seq), source)
                 lastAckedSeq = seq
             }
-            if (probe) window.probe(seq) else window.add(seq, clear, lastData)
+            when {
+                probe -> window.probe(seq)
+                sleeping -> window.idle(seq, lastData, onIdle)
+                else -> window.add(seq, clear, lastData)
+            }
         }
     }
 

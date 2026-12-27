@@ -10,7 +10,9 @@
 #include <bluetoothapis.h>
 #include <bcrypt.h>
 #include <opus.h>
+#include <algorithm>
 #include <array>
+#include <vector>
 #include <atomic>
 #include <cstring>
 #include <memory>
@@ -34,7 +36,7 @@ struct Socket {
             p += sent;
         }
     }
-    int read(void* data, int capacity, int timeoutMs) {
+    int read(void* data, int capacity, int timeoutMs, sockaddr_in* source = nullptr) {
         fd_set readSet;
         FD_ZERO(&readSet);
         FD_SET(handle, &readSet);
@@ -42,7 +44,11 @@ struct Socket {
         int ready = select(0, &readSet, nullptr, nullptr, &timeout);
         if (ready < 0) throw wstring(L"等待接收端回复失败，错误码 ") + std::to_wstring(WSAGetLastError());
         if (ready == 0) return 0;
-        int len = recv(handle, static_cast<char*>(data), capacity, 0);
+        int size = sizeof(sockaddr_in);
+        int len = source ? recvfrom(handle, static_cast<char*>(data), capacity, 0, (sockaddr*)source, &size)
+                         : recv(handle, static_cast<char*>(data), capacity, 0);
+        if (source && (len == 0 || (len < 0 && (WSAGetLastError() == WSAECONNRESET ||
+                                               WSAGetLastError() == WSAEMSGSIZE)))) return 0;
         if (len <= 0) throw wstring(L"未收到回复，请确认安卓端已开始接收。");
         return len;
     }
@@ -51,9 +57,47 @@ struct Socket {
 class Sender {
 public:
     virtual void push(const Frame& pcm) = 0;
+    virtual void idle() = 0;
+    virtual void pollIdle() {}
+    virtual bool supportsIdle() const { return true; }
     virtual void finish() noexcept {}
     virtual ~Sender() = default;
 };
+
+inline std::array<BYTE, 16> discoverTag(const std::string& code) {
+    BCRYPT_ALG_HANDLE sha = nullptr;
+    if (BCryptOpenAlgorithmProvider(&sha, BCRYPT_SHA256_ALGORITHM, nullptr, BCRYPT_ALG_HANDLE_HMAC_FLAG) < 0)
+        throw wstring(L"无法初始化配对发现。");
+    BYTE digest[32];
+    BYTE label[] = "PadEar-Discover-v1";
+    auto status = BCryptHash(sha, (PUCHAR)code.data(), ULONG(code.size()), label, sizeof(label) - 1,
+                             digest, sizeof(digest));
+    BCryptCloseAlgorithmProvider(sha, 0);
+    if (status < 0) throw wstring(L"无法生成配对发现标识。");
+    std::array<BYTE, 16> tag;
+    std::copy_n(digest, tag.size(), tag.begin());
+    return tag;
+}
+
+inline std::vector<ULONG> broadcastTargets(SOCKET socket) {
+    std::vector<ULONG> targets;
+    INTERFACE_INFO interfaces[64]{};
+    DWORD bytes = 0;
+    if (!WSAIoctl(socket, SIO_GET_INTERFACE_LIST, nullptr, 0, interfaces, sizeof(interfaces), &bytes, nullptr, nullptr)) {
+        for (size_t i = 0; i < bytes / sizeof(INTERFACE_INFO); ++i) {
+            auto& nic = interfaces[i];
+            if (!(nic.iiFlags & IFF_UP) || (nic.iiFlags & IFF_LOOPBACK) ||
+                nic.iiAddress.AddressIn.sin_family != AF_INET) continue;
+            ULONG mask = nic.iiNetmask.AddressIn.sin_addr.s_addr;
+            if (ntohl(mask) >= 0xfffffffeu) continue; // /31 and /32 have no directed broadcast.
+            ULONG ip = nic.iiAddress.AddressIn.sin_addr.s_addr | ~mask;
+            if (ip != INADDR_BROADCAST && std::find(targets.begin(), targets.end(), ip) == targets.end())
+                targets.push_back(ip);
+        }
+    }
+    targets.push_back(INADDR_BROADCAST);
+    return targets;
+}
 
 class LanSender final : public Sender {
     Socket sock;
@@ -61,7 +105,8 @@ class LanSender final : public Sender {
     BCRYPT_KEY_HANDLE key = nullptr;
     BYTE prefix[8]{};
     ULONG sequence = 0, acknowledged = 0;
-    ULONGLONG lastAck = 0;
+    ULONGLONG lastAck = 0, nextPoll = 0;
+    bool legacy = false;
 
     static void check(NTSTATUS result) {
         if (result < 0) throw wstring(L"Windows 加密服务不可用，错误码 ") +
@@ -128,44 +173,85 @@ public:
         if (aes) BCryptCloseAlgorithmProvider(aes, 0);
         if (kdf) BCryptCloseAlgorithmProvider(kdf, 0);
     }
-    void open(const wstring& address, const std::string& code, const std::atomic_bool& cancel) {
+    wstring open(const wstring& address, const std::string& code, const std::atomic_bool& cancel,
+                 bool watching = false) {
         sockaddr_in target{};
         target.sin_family = AF_INET;
         target.sin_port = htons(42868);
-        if (InetPtonW(AF_INET, address.c_str(), &target.sin_addr) != 1)
+        if (!address.empty() && InetPtonW(AF_INET, address.c_str(), &target.sin_addr) != 1)
             throw wstring(L"请填写安卓端显示的 IPv4 地址。");
         sock.handle = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         if (sock.handle == INVALID_SOCKET) throw wstring(L"无法创建局域网连接。");
-        // A phone which is still starting may return ICMP Port Unreachable. Allow retries.
-        BOOL off = FALSE;
+        BOOL off = FALSE, on = TRUE;
         DWORD returned = 0;
         WSAIoctl(sock.handle, SIO_UDP_CONNRESET, &off, sizeof(off), nullptr, 0, &returned, nullptr, nullptr);
-        if (connect(sock.handle, (sockaddr*)&target, sizeof(target)) != 0)
-            throw wstring(L"无法连接这个地址，请检查网络。");
-        BYTE response[64];
-        bool found = false;
-        for (int i = 0; i < 6 && !cancel; ++i) {
-            sock.write("PEQ1", 4);
-            if (sock.read(response, sizeof(response), 400) == 20 && !memcmp(response, "PES1", 4)) {
-                found = true;
-                break;
+        setsockopt(sock.handle, SOL_SOCKET, SO_BROADCAST, (char*)&on, sizeof(on));
+        const auto tag = discoverTag(code);
+        BYTE request[20] = {'P','E','D','1'}, response[64];
+        memcpy(request + 4, tag.data(), tag.size());
+        auto ask = [&](sockaddr_in to, bool old = false) {
+            return sendto(sock.handle, old ? "PEQ1" : (char*)request, old ? 4 : sizeof(request),
+                          0, (sockaddr*)&to, sizeof(to)) == (old ? 4 : 20);
+        };
+        auto receive = [&](bool unicast) {
+            sockaddr_in from{};
+            if (cancel || sock.read(response, sizeof(response), 200, &from) != 20 ||
+                memcmp(response, "PES1", 4) || from.sin_port != target.sin_port ||
+                (unicast && from.sin_addr.s_addr != target.sin_addr.s_addr)) return false;
+            target = from;
+            return true;
+        };
+        // Remain unconnected until we know the sender of PES1. Never broadcast PEQ1.
+        bool found = !cancel && !address.empty() && ask(target) && receive(true);
+        for (int round = 0; !found && !cancel && round < (watching ? 1 : 6); ++round) {
+            bool sent = false;
+            for (auto ip : broadcastTargets(sock.handle)) {
+                auto to = target;
+                to.sin_addr.s_addr = ip;
+                if (ask(to)) sent = true;
+            }
+            found = sent && receive(false);
+            if (!found && !address.empty() && !watching && !cancel) {
+                // A manually addressed v1.0 receiver only understands PEQ1 and continuous PCM.
+                legacy = found = ask(target, true) && receive(true);
             }
         }
-        if (!found) throw wstring(L"找不到接收端。请检查地址、同一局域网及访客网络隔离。");
+        if (!found || cancel) throw wstring(L"未找到接收端，请检查配对码和局域网，或手动填写安卓地址。");
+        if (connect(sock.handle, (sockaddr*)&target, sizeof(target)) != 0)
+            throw wstring(L"无法连接这个地址，请检查网络。");
+        wchar_t actual[INET_ADDRSTRLEN]{};
+        InetNtopW(AF_INET, &target.sin_addr, actual, ARRAYSIZE(actual));
         setup(code, response + 4);
         for (int i = 0; i < 5 && !cancel; ++i) {
             transmit("PLAY", 4);
-            if (readAck(500)) return;
+            // Duplicate broadcasts may have queued additional PES1 replies. They are not retries.
+            const auto deadline = GetTickCount64() + 500;
+            while (!cancel) {
+                auto now = GetTickCount64();
+                if (now >= deadline) break;
+                if (readAck(int(std::min<ULONGLONG>(200, deadline - now)))) return actual;
+            }
         }
-        throw wstring(L"验证失败。请检查本次连接码以及安卓端的提示。");
+        throw wstring(L"验证失败。请检查配对码以及安卓端的提示。");
+    }
+    bool supportsIdle() const override { return !legacy; }
+    void checkLink(ULONGLONG timeout) {
+        while (readAck(0)) {}
+        if (GetTickCount64() - lastAck > timeout) throw wstring(L"接收端已离线。");
     }
     void push(const Frame& pcm) override {
         transmit(pcm.data(), sizeof(pcm));
-        if (sequence % 10 == 0) {
-            readAck(0);
-            if (GetTickCount64() - lastAck > 3300)
-                throw wstring(L"接收端已离线，请在安卓端重新开始接收。");
-        }
+        if (sequence % 10 == 0) checkLink(3300);
+    }
+    void idle() override {
+        transmit("IDLE", 4);
+        checkLink(3800);
+    }
+    void pollIdle() override {
+        auto now = GetTickCount64();
+        if (now < nextPoll) return;
+        nextPoll = now + 50;
+        checkLink(3800);
     }
     void finish() noexcept override {
         for (int i = 0; i < 3; ++i) {
@@ -237,6 +323,14 @@ public:
         encoder = opus_encoder_create(48000, 2, OPUS_APPLICATION_AUDIO, &error);
         if (!encoder || opus_encoder_ctl(encoder, OPUS_SET_BITRATE(128000)) != OPUS_OK)
             throw wstring(L"无法启动 Opus 编码器。");
+    }
+    void idle() override {
+        used = 0;
+        buffer.fill(0);
+        // Android releases the decoder on idle. Start the next talkspurt with fresh state too.
+        opus_encoder_ctl(encoder, OPUS_RESET_STATE);
+        const BYTE empty[2]{};
+        sock.write(empty, sizeof(empty));
     }
     void push(const Frame& pcm) override {
         memcpy(buffer.data() + used, pcm.data(), sizeof(pcm));

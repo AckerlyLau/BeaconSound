@@ -12,6 +12,7 @@ import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioTrack
 import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
@@ -22,19 +23,24 @@ import android.net.wifi.WifiManager
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.WindowManager
 import java.io.ByteArrayOutputStream
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.NetworkInterface
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicReference
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
+import org.robolectric.shadow.api.Shadow
 import org.robolectric.shadows.AudioDeviceInfoBuilder
 import org.robolectric.shadows.ShadowAudioTrack
 import org.robolectric.shadows.ShadowBluetoothServerSocket
@@ -42,7 +48,9 @@ import org.robolectric.shadows.ShadowMediaSession
 import org.robolectric.shadows.ShadowNetwork
 import org.robolectric.shadows.ShadowNetworkCapabilities
 import org.robolectric.shadows.ShadowPowerManager
-import org.robolectric.util.ReflectionHelpers
+import org.robolectric.shadows.ShadowSettings
+import org.robolectric.shadows.ShadowWifiManager
+import org.robolectric.shadows.ShadowWindowManagerImpl
 
 // Robolectric's default MediaSession shadow has no system media service behind it.
 @Implements(MediaSession::class)
@@ -74,8 +82,15 @@ class TestRfcommServer : ShadowBluetoothServerSocket() {
     init { latest = this }
 }
 
+// Android's finalizer calls release again. Robolectric 4.16 subtracts even an already
+// released lock, so only count explicit acquire/release calls by the service.
+@Implements(WifiManager.MulticastLock::class)
+class TestMulticastLock : ShadowWifiManager.ShadowMulticastLock() {
+    @Implementation protected fun finalize() {}
+}
+
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], shadows = [RecordingSession::class])
+@Config(sdk = [35], shadows = [RecordingSession::class, TestMulticastLock::class])
 class PlaybackTest {
     private fun await(condition: () -> Boolean) {
         val deadline = System.nanoTime() + 7_000_000_000
@@ -87,23 +102,19 @@ class PlaybackTest {
         }
     }
 
-    private fun withReceiver(device: AudioDeviceInfo? = null, test: (ReceiverService, RecordingSession) -> Unit) {
+    private fun withReceiver(test: (ReceiverService, RecordingSession) -> Unit) {
         val controller = Robolectric.buildService(ReceiverService::class.java).create()
         val service = controller.get()
         val wifi = shadowOf(service.applicationContext.getSystemService(WifiManager::class.java)!!)
         service.localAddress = { InetAddress.getByName("127.0.0.1") as Inet4Address }
         try {
             val start = Intent(service, ReceiverService::class.java)
-            if (device != null) {
-                shadowOf(service.getSystemService(AudioManager::class.java)!!).setOutputDevices(listOf(device))
-                start.putExtra(ReceiverService.DEVICE, device.id)
-            }
             assertEquals(Service.START_REDELIVER_INTENT, service.onStartCommand(start, 0, 1))
             await { ReceiverService.status.value.phase == Phase.WAITING }
             val media = RecordingSession.latest
             assertTrue(media.live)
             assertEquals(PlaybackState.STATE_BUFFERING, media.state)
-            assertEquals(1, wifi.activeLockCount)
+            assertEquals(2, wifi.activeLockCount)
             val notice = shadowOf(service).lastForegroundNotification
             assertEquals(Notification.MediaStyle::class.java.name, notice.extras.getString(Notification.EXTRA_TEMPLATE))
             assertEquals(ReceiverService.STOP, shadowOf(notice.actions.single().actionIntent).savedIntent.action)
@@ -125,6 +136,9 @@ class PlaybackTest {
             TestSender(PORT).use { sender ->
                 val first = sender.query(ready.code)
                 val firstPlay = sender.play()
+                await { status.value.phase == Phase.STANDBY }
+                assertEquals(PlaybackState.STATE_PAUSED, media.state)
+                assertNull(audio.lastAudioFocusRequest)
                 sender.send(sender.packet(2, ByteArray(PCM_SIZE) { 1 }))
                 await { status.value.phase == Phase.PLAYING }
                 assertEquals(PlaybackState.STATE_PLAYING, media.state)
@@ -143,6 +157,7 @@ class PlaybackTest {
                 assertFalse(shadowOf(service).isStoppedBySelf)
                 assertFalse(first.contentEquals(sender.query(ready.code, 724)))
                 val nextPlay = sender.play()
+                sender.send(sender.packet(2, ByteArray(PCM_SIZE) { 1 }))
                 assertNotEquals(firstPlay.take(12), nextPlay.take(12))
                 await { status.value.phase == Phase.PLAYING }
                 focus.listener.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS)
@@ -178,10 +193,10 @@ class PlaybackTest {
             repeat(2) {
                 val socket = shadowOf(server.deviceConnected(remote))
                 socket.inputStreamFeeder.use { data ->
-                    data.write("PEA1".toByteArray())
+                    data.write("PEA1".toByteArray() + byteArrayOf(0, 0))
                     data.flush()
-                    await { ReceiverService.status.value.phase == Phase.PLAYING }
-                    assertEquals(PlaybackState.STATE_PLAYING, media.state)
+                    await { ReceiverService.status.value.phase == Phase.STANDBY }
+                    assertEquals(PlaybackState.STATE_PAUSED, media.state)
                 }
                 await { ReceiverService.status.value.phase == Phase.WAITING }
                 assertTrue(media.live)
@@ -196,44 +211,250 @@ class PlaybackTest {
         }
     }
 
-    @Test fun unplugAndPermanentFocusLossEndReception() {
-        for (unplug in listOf(true, false)) withReceiver { service, media ->
+    @Test fun idleAndFocusLossReleaseOutputAndAllowPlaybackToResume() {
+        withReceiver { service, media ->
+            val status = ReceiverService.status
+            val audio = shadowOf(service.getSystemService(AudioManager::class.java)!!)
             TestSender(PORT).use { sender ->
-                sender.query(ReceiverService.status.value.code)
+                sender.query(status.value.code)
                 sender.play()
-                await { ReceiverService.status.value.phase == Phase.PLAYING }
-                if (unplug) service.sendBroadcast(Intent(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
-                else shadowOf(service.getSystemService(AudioManager::class.java)!!)
-                    .lastAudioFocusRequest.listener.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS)
-                await { ReceiverService.status.value.phase == Phase.IDLE }
-                assertFalse(media.live)
-                assertTrue(shadowOf(service).isStoppedBySelf)
+                var seq = 1
+                fun sound() {
+                    sender.send(sender.packet(++seq, ByteArray(PCM_SIZE) { 1 }))
+                    await { status.value.phase == Phase.PLAYING }
+                    assertFalse(status.value.yielded)
+                }
+                fun idle() {
+                    sender.send(sender.packet(++seq, "IDLE".toByteArray()))
+                    sender.receive()
+                    await { status.value.phase == Phase.STANDBY && !status.value.yielded }
+                    assertEquals(PlaybackState.STATE_PAUSED, media.state)
+                    assertSame(audio.lastAudioFocusRequest.audioFocusRequest, audio.lastAbandonedAudioFocusRequest)
+                }
+                sound()
+                idle()
+                sound()
+                media.controls.onPause()
+                await { status.value.yielded && audio.lastAbandonedAudioFocusRequest === audio.lastAudioFocusRequest.audioFocusRequest }
+                assertTrue(media.live)
+                media.controls.onPlay()
+                sound()
+                audio.lastAudioFocusRequest.listener.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS)
+                assertTrue(status.value.yielded)
+                assertFalse(shadowOf(service).isStoppedBySelf)
+                idle()
+                sound()
+                assertTrue(media.live)
+                assertFalse(shadowOf(service).isStoppedBySelf)
             }
         }
     }
 
-    @Test fun losingHeadsetWhileWaitingOrOpeningOutputInvalidatesCode() {
-        val headset = AudioDeviceInfoBuilder.newBuilder().setType(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP).build()
-        // The fixture builder otherwise gives all ports ID 0, reserved for system routing.
-        val port = ReflectionHelpers.getField<Any>(headset, "mPort")
-        ReflectionHelpers.setField(ReflectionHelpers.getField<Any>(port, "mHandle"), "mId", 21)
-        ReflectionHelpers.setField(port, "mRole", 2) // AudioPort.ROLE_SINK
-        withReceiver { service, _ ->
+    @Test fun focusDenialYieldsUntilResumedAndIdleReleasesTheActualTrack() {
+        withReceiver { service, media ->
             val audio = shadowOf(service.getSystemService(AudioManager::class.java)!!)
-            audio.addOutputDevice(headset, true)
-            audio.removeOutputDevice(headset, true)
-            await { ReceiverService.status.value.phase == Phase.IDLE }
-            assertTrue(shadowOf(service).isStoppedBySelf)
+            val status = ReceiverService.status
+            val written = AtomicReference<AudioTrack>()
+            val callback = ShadowAudioTrack.OnAudioDataWrittenListener { track, _, _ -> written.set(track) }
+            ShadowAudioTrack.addAudioDataListener(callback)
+            try {
+                TestSender(PORT).use { sender ->
+                    sender.query(status.value.code)
+                    sender.play()
+                    audio.setNextFocusRequestResponse(AudioManager.AUDIOFOCUS_REQUEST_FAILED)
+                    sender.send(sender.packet(2, ByteArray(PCM_SIZE) { 1 }))
+                    await { status.value.yielded }
+                    assertNull(written.get())
+                    assertTrue(media.live)
+                    audio.setNextFocusRequestResponse(AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+                    service.onStartCommand(Intent(ReceiverService.RESUME), 0, 2)
+                    sender.send(sender.packet(3, ByteArray(PCM_SIZE) { 1 }))
+                    await { status.value.phase == Phase.PLAYING && written.get() != null }
+                    sender.send(sender.packet(4, "IDLE".toByteArray()))
+                    await { status.value.phase == Phase.STANDBY }
+                    assertEquals(AudioTrack.STATE_UNINITIALIZED, written.get().state)
+                    assertSame(audio.lastAudioFocusRequest.audioFocusRequest, audio.lastAbandonedAudioFocusRequest)
+                }
+            } finally {
+                ShadowAudioTrack.removeAudioDataListener(callback)
+            }
         }
-        withReceiver(headset) { service, _ ->
-            // The route disappears before the system posts its removal callback.
-            shadowOf(service.getSystemService(AudioManager::class.java)!!).setOutputDevices(emptyList())
+    }
+
+    @Test fun addressChangeUpdatesWaitingScreenWithoutChangingCode() {
+        withReceiver { service, media ->
+            val status = ReceiverService.status
+            val code = status.value.code
+            service.localAddress = { InetAddress.getByName("10.29.1.23") as Inet4Address }
+            val network = ShadowNetwork.newInstance(18)
+            val callbacks = shadowOf(service.getSystemService(ConnectivityManager::class.java)!!).networkCallbacks
+            callbacks.single().onLinkPropertiesChanged(network, LinkProperties())
+            await { status.value.address == "10.29.1.23" }
+            assertTrue(media.subtitle!!.contains("10.29.1.23"))
+            assertEquals(code, status.value.code)
+        }
+    }
+
+    @Test fun overlayRequiresBothUserConsentAndPermissionAndIsRemovedOnStop() {
+        withReceiver { service, media ->
+            val prefs = Prefs(service)
+            val window = service.getSystemService(WindowManager::class.java)!!
+            val manager = Shadow.extract<ShadowWindowManagerImpl>(window)
+            fun refresh() { service.onStartCommand(Intent(ReceiverService.OVERLAY), 0, 2) }
+            assertTrue(manager.views.isEmpty())
+            prefs.overlay = true
+            ShadowSettings.setCanDrawOverlays(false)
+            refresh()
+            assertTrue(manager.views.isEmpty())
+            ShadowSettings.setCanDrawOverlays(true)
+            refresh()
+            refresh()
+            val params = manager.views.single().layoutParams as WindowManager.LayoutParams
+            assertEquals(1, params.width)
+            assertEquals(1, params.height)
+            assertEquals(0f, params.alpha, 0f)
+            media.controls.onStop()
+            assertTrue(manager.views.isEmpty())
+        }
+    }
+
+    @Test fun interruptedProcessAndPairingPreferences() {
+        val app = RuntimeEnvironment.getApplication()
+        val prefs = Prefs(app)
+        assertTrue(prefs.rememberCode)
+        assertFalse(prefs.autoStart)
+        assertFalse(prefs.overlay)
+        val original = prefs.pairingCode()
+        assertEquals(12, original.length)
+        assertEquals(original, Prefs(app).pairingCode())
+        val reset = prefs.resetCode()
+        assertNotEquals(original, reset)
+        assertEquals(reset, Prefs(app).pairingCode())
+        prefs.rememberCode = false
+        assertNotEquals(prefs.pairingCode(), Prefs(app).pairingCode())
+        prefs.started()
+        assertFalse(prefs.detectInterrupted(true))
+        assertTrue(Prefs(app).detectInterrupted(false))
+        assertTrue(prefs.lastStop.contains("上次进程被系统后台终止"))
+        assertFalse(prefs.detectInterrupted(false))
+        prefs.started()
+        prefs.stopped("用户停止")
+        assertFalse(prefs.detectInterrupted(false))
+    }
+
+    @Test fun listenerFailureRecoversWithSameCodeAndResetReplacesIt() {
+        val controller = Robolectric.buildService(ReceiverService::class.java).create()
+        val service = controller.get()
+        val status = ReceiverService.status
+        val listeners = CopyOnWriteArrayList<Lan>()
+        service.openLan = { code -> Lan(code = code).also { listeners += it } }
+        try {
+            service.onStartCommand(Intent(), 0, 1)
+            await { status.value.phase == Phase.WAITING }
+            val code = status.value.code
             TestSender(PORT).use { sender ->
-                sender.query(ReceiverService.status.value.code)
-                sender.send(sender.packet(1, "PLAY".toByteArray()))
-                await { ReceiverService.status.value.phase == Phase.IDLE }
-                assertEquals("指定的播放设备已断开", ReceiverService.status.value.message)
-                assertTrue(shadowOf(service).isStoppedBySelf)
+                sender.query(code)
+                sender.play()
+                sender.send(sender.packet(2, ByteArray(PCM_SIZE) { 2 }))
+                await { status.value.phase == Phase.PLAYING }
+                listeners.first().close()
+                await { listeners.size == 2 && status.value.phase == Phase.WAITING }
+                assertEquals(code, status.value.code)
+                assertTrue(Prefs(service).lastStop.contains("局域网暂时不可用"))
+                service.onStartCommand(Intent(ReceiverService.RESET), 0, 2)
+                await { listeners.size == 3 && status.value.code != code }
+                assertEquals(Prefs(service).pairingCode(), status.value.code)
+                sender.query(status.value.code, discover = true)
+                sender.play()
+                await { status.value.phase == Phase.STANDBY }
+                assertFalse(shadowOf(service).isStoppedBySelf)
+            }
+        } finally {
+            controller.destroy()
+            await { !ShadowPowerManager.getLatestWakeLock().isHeld }
+        }
+    }
+
+    @Test fun headsetRemovalInStandbyAndDuringPlaybackKeepsTheSameComputerConnected() {
+        withReceiver { service, media ->
+            val audio = shadowOf(service.getSystemService(AudioManager::class.java)!!)
+            val status = ReceiverService.status
+            val code = status.value.code
+            val headset = AudioDeviceInfoBuilder.newBuilder().setType(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP).build()
+            val speaker = AudioDeviceInfoBuilder.newBuilder().setType(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER).build()
+            fun unplug(phase: Phase) {
+                service.sendBroadcast(Intent(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
+                audio.removeOutputDevice(headset, true)
+                shadowOf(Looper.getMainLooper()).idle()
+                assertEquals(phase, status.value.phase)
+                assertEquals(code, status.value.code)
+                assertEquals("127.0.0.1", status.value.peer)
+                assertFalse(shadowOf(service).isStoppedBySelf)
+                assertTrue(media.live)
+            }
+            TestSender(PORT).use { sender ->
+                audio.addOutputDevice(headset, true)
+                sender.query(code)
+                sender.play()
+                await { status.value.phase == Phase.STANDBY }
+                unplug(Phase.STANDBY)
+                assertNull(audio.lastAudioFocusRequest)
+                sender.send(sender.packet(2, "IDLE".toByteArray()))
+                assertArrayEquals(sender.packet(2 or Int.MIN_VALUE, Stream.ready), sender.receive())
+
+                audio.addOutputDevice(headset, true)
+                ShadowAudioTrack.setRoutedDevice(headset)
+                sender.send(sender.packet(3, ByteArray(PCM_SIZE) { 1 }))
+                await { status.value.phase == Phase.PLAYING && status.value.playingOn == headset.label() }
+                val focus = audio.lastAudioFocusRequest
+                unplug(Phase.PLAYING)
+                ShadowAudioTrack.setRoutedDevice(null)
+                await { status.value.playingOn.isEmpty() }
+                ShadowAudioTrack.setRoutedDevice(speaker)
+                await { status.value.playingOn == "内置扬声器" }
+                assertEquals(PlaybackState.STATE_PLAYING, media.state)
+                assertSame(focus, audio.lastAudioFocusRequest)
+                assertNull(audio.lastAbandonedAudioFocusRequest)
+                assertFalse(status.value.paused)
+                assertFalse(status.value.yielded)
+
+                // Same key and sequence space, with no second handshake after switching back.
+                audio.addOutputDevice(headset, true)
+                ShadowAudioTrack.setRoutedDevice(null)
+                ShadowAudioTrack.setRoutedDevice(headset)
+                await { status.value.playingOn == headset.label() }
+                sender.send(sender.packet(4, ByteArray(PCM_SIZE) { 2 }))
+                sender.send(sender.packet(5, "IDLE".toByteArray()))
+                assertArrayEquals(sender.packet(5 or Int.MIN_VALUE, Stream.ready), sender.receive())
+                await { status.value.phase == Phase.STANDBY }
+                assertEquals("", status.value.playingOn)
+                assertEquals(code, status.value.code)
+                assertTrue(media.live)
+            }
+        }
+    }
+
+    @Test fun unavailableAudioTrackIsRetriedWithoutReconnecting() {
+        withReceiver { service, media ->
+            val status = ReceiverService.status
+            val code = status.value.code
+            TestSender(PORT).use { sender ->
+                sender.query(code)
+                sender.play()
+                ShadowAudioTrack.enableIllegalStateOnPlay(true)
+                try {
+                    sender.send(sender.packet(2, ByteArray(PCM_SIZE) { 1 }))
+                    await { status.value.message.contains("正在重试") }
+                    assertTrue(media.live)
+                    assertFalse(shadowOf(service).isStoppedBySelf)
+                } finally {
+                    ShadowAudioTrack.enableIllegalStateOnPlay(false)
+                }
+                SystemClock.sleep(510)
+                sender.send(sender.packet(3, ByteArray(PCM_SIZE) { 2 }))
+                await { status.value.phase == Phase.PLAYING }
+                assertEquals(code, status.value.code)
+                assertEquals(PlaybackState.STATE_PLAYING, media.state)
             }
         }
     }
@@ -241,7 +462,7 @@ class PlaybackTest {
     @Test fun mediaControlsAndServiceDestructionReleaseTheSession() {
         withReceiver { service, media ->
             media.controls.onPause()
-            assertTrue(shadowOf(service).isStoppedBySelf)
+            assertFalse(shadowOf(service).isStoppedBySelf)
         }
         withReceiver { service, media ->
             media.controls.onStop()
@@ -278,6 +499,7 @@ class PlaybackTest {
         val received = ByteArrayOutputStream()
         val callback = ShadowAudioTrack.OnAudioDataWrittenListener { player, bytes, format ->
             assertEquals(AudioAttributes.USAGE_MEDIA, player.audioAttributes.usage)
+            assertNull(player.preferredDevice)
             assertEquals(48_000, format.sampleRate)
             assertEquals(AudioFormat.CHANNEL_OUT_STEREO, format.channelMask)
             assertEquals(AudioFormat.ENCODING_PCM_16BIT, format.encoding)
@@ -290,8 +512,8 @@ class PlaybackTest {
             ShadowAudioTrack.setRoutedDevice(headset)
             val packet = ByteArray(PCM_SIZE) { it.toByte() }
             for (stable in listOf(false, true)) {
-                Output({ true }, { 0.5f }) { route, _ -> assertEquals(headset, route) }.use {
-                    it.start(null, bluetooth = false, stable = stable)
+                Output({ true }, { 0.5f }, { label -> assertEquals(headset.label(), label) }, {}).use {
+                    it.start(bluetooth = false, stable = stable)
                     it.play(packet)
                 }
             }
@@ -301,45 +523,43 @@ class PlaybackTest {
         }
     }
 
-    @Test fun switchingBluetoothProfileIsSafeButSpeakerFallbackIsNot() {
-        val classic = AudioRoute(1, AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, "Buds", "AA:BB")
-        val le = AudioRoute(2, AudioDeviceInfo.TYPE_BLE_HEADSET, "Buds")
-        assertTrue(routeMatches(classic, le))
-        assertTrue(routeMatches(le, classic))
-        assertTrue(routeMatches(classic, le.copy(name = "Alias", address = "aa:bb")))
-        assertTrue(routeMatches(classic, classic))
-        assertFalse(routeMatches(classic, null))
-        assertFalse(routeMatches(classic, le.copy(name = "Other")))
-        assertFalse(routeMatches(classic, le.copy(type = AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, address = "AA:BB")))
-        assertFalse(routeMatches(le, classic.copy(name = "Other", address = "")))
-        assertTrue(routeMatches(null, le))
-    }
-
-    @Test fun routingUsesCallbacksAndUnregistersOnClose() {
+    @Test fun routingCallbackUpdatesOnlyTheLabelAndNeverChangesGain() {
         val main = shadowOf(Looper.getMainLooper())
         val classic = AudioDeviceInfoBuilder.newBuilder().setType(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP).build()
         val le = AudioDeviceInfoBuilder.newBuilder().setType(AudioDeviceInfo.TYPE_BLE_HEADSET).build()
-        assertTrue(classic.label().startsWith("蓝牙 · "))
-        assertTrue(le.label().startsWith("蓝牙 LE · "))
-        val reports = mutableListOf<AudioDeviceInfo?>()
+        val speaker = AudioDeviceInfoBuilder.newBuilder().setType(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER).build()
+        val labels = mutableListOf<String>()
+        val peaks = mutableListOf<Float>()
+        var gain = 0.5f
+        val halfScale = ByteArray(PCM_SIZE) { if (it % 2 == 0) 0 else 64 }
         ShadowAudioTrack.setRoutedDevice(classic)
-        val packet = ByteArray(PCM_SIZE)
-        Output({ true }, { 1f }) { route, _ -> reports.add(route) }.use { output ->
-            output.start(null, bluetooth = false, stable = false)
+        Output({ true }, { gain }, { labels += it }, { peaks += it }).use { output ->
+            output.start(bluetooth = false, stable = false)
+            assertTrue(labels.last().startsWith("蓝牙 · "))
+            main.idle()
             fun frame() {
                 SystemClock.sleep(60)
-                output.play(packet)
+                output.play(halfScale)
+                assertEquals(gain * 0.5f, peaks.last(), 0f)
             }
             frame()
-            assertSame(classic, reports.last())
+            ShadowAudioTrack.setRoutedDevice(null)
             main.idle()
+            assertEquals("", labels.last())
+            frame()
+            SystemClock.sleep(3000)
+            frame()
+            ShadowAudioTrack.setRoutedDevice(speaker)
+            main.idle()
+            assertEquals("内置扬声器", labels.last())
+            frame()
+            gain = 0.75f
             ShadowAudioTrack.setRoutedDevice(null)
             ShadowAudioTrack.setRoutedDevice(le)
-            frame()
-            assertSame(classic, reports.last()) // callback not dispatched yet
             main.idle()
+            assertTrue(labels.last().startsWith("蓝牙 LE · "))
             frame()
-            assertSame(le, reports.last())
+            assertEquals(5, peaks.size)
         }
         main.idle()
         ShadowAudioTrack.setRoutedDevice(null)
@@ -347,7 +567,7 @@ class PlaybackTest {
     }
 
     @Suppress("DEPRECATION")
-    @Test fun foregroundServiceStopsAndExplainsMissingNetwork() {
+    @Test fun foregroundServiceWaitsForMissingNetwork() {
         val controller = Robolectric.buildService(ReceiverService::class.java).create()
         try {
             val service = controller.get()
@@ -367,21 +587,20 @@ class PlaybackTest {
             ShadowPowerManager.clearWakeLocks()
             service.onStartCommand(Intent(service, ReceiverService::class.java), 0, 1)
             assertEquals(ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK, service.foregroundServiceType)
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+                service.foregroundServiceType)
             val intent = shadowOf(shadowOf(service).lastForegroundNotification.contentIntent).savedIntent
             val flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             assertEquals(flags, intent.flags and flags)
-            val deadline = System.nanoTime() + 2_000_000_000
-            while (ReceiverService.status.value.running && System.nanoTime() < deadline) {
-                Thread.sleep(10)
-                shadowOf(Looper.getMainLooper()).idle()
-            }
-            assertEquals(Phase.IDLE, ReceiverService.status.value.phase)
-            assertTrue(ReceiverService.status.value.message.contains("Wi-Fi"))
+            await { ReceiverService.status.value.phase == Phase.WAITING }
+            assertEquals("", ReceiverService.status.value.address)
+            assertTrue(RecordingSession.latest.subtitle!!.contains("Wi-Fi"))
             val wake = ShadowPowerManager.getLatestWakeLock()
             assertEquals("PadEar:audio", shadowOf(wake).tag)
             assertEquals(1, shadowOf(wake).timesHeld)
-            assertFalse(wake.isHeld)
+            assertTrue(wake.isHeld)
+            service.onStartCommand(Intent(ReceiverService.STOP), 0, 2)
+            await { !wake.isHeld }
         } finally {
             controller.destroy()
         }

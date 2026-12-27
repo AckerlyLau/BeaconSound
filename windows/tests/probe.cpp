@@ -1,7 +1,38 @@
 #include "capture.hpp"
+#include "pairing.hpp"
 #include <cassert>
 #include <cstdio>
 #include <thread>
+
+static void testPairing() {
+    const std::string code = "ABCDEFGHJKLM";
+    const std::array<BYTE, 16> tag{0x8a,0xbc,0x48,0xdd,0x66,0x52,0x09,0x4e,
+                                   0x0a,0x3a,0xb1,0xe7,0x6b,0x65,0x06,0x1f};
+    assert(discoverTag(code) == tag);
+    const auto path = L"Software\\PadEarPairTest-" + std::to_wstring(GetCurrentProcessId());
+    assert(!saveCode(path.c_str(), "invalid"));
+    assert(saveCode(path.c_str(), code));
+    BYTE raw[4096];
+    DWORD size = sizeof(raw);
+    assert(!RegGetValueW(HKEY_CURRENT_USER, path.c_str(), L"SavedCode", RRF_RT_REG_BINARY, nullptr, raw, &size));
+    assert(size > code.size() && std::search(raw, raw + size, code.begin(), code.end()) == raw + size);
+    assert(loadCode(path.c_str()) == code);
+    assert(saveCode(path.c_str(), {}) && loadCode(path.c_str()).empty());
+    assert(!RegDeleteKeyW(HKEY_CURRENT_USER, path.c_str()));
+}
+
+static void testSilence() {
+    SilenceGate gate;
+    const Clock::time_point now{};
+    assert(gate.step(now, 0, false) == SilenceGate::Heartbeat);
+    assert(gate.step(now + 999ms, 15, false) == SilenceGate::Wait);
+    assert(gate.step(now + 1s, 0, false) == SilenceGate::Heartbeat);
+    assert(gate.step(now + 1005ms, 16, false) == SilenceGate::Audio);
+    assert(gate.step(now + 5s, 15, false) == SilenceGate::Audio);
+    assert(gate.step(now + 5005ms, 0, false) == SilenceGate::Heartbeat);
+    assert(gate.step(now + 5010ms, 0, true) == SilenceGate::Audio);
+    assert(!gate.sleeping);
+}
 
 static void testVirtualAudioNames() {
     for (auto name : {L"CABLE Input", L"Speakers (VB-Audio)", L"VB-CABLE",
@@ -135,8 +166,10 @@ int main(int argc, char** argv) {
     testConversion();
     testVirtualAudioNames();
     if (argc == 1 || (argc == 2 && !std::strcmp(argv[1], "--self-test"))) {
+        testPairing();
+        testSilence();
         testAudioRecovery();
-        std::puts("OK: conversion, virtual device matching, HKCU rollback and recovery");
+        std::puts("OK: HMAC, DPAPI, idle, conversion, virtual device matching, HKCU rollback and recovery");
         return 0;
     }
     if (argc != 3) return 1;
@@ -150,6 +183,7 @@ int main(int argc, char** argv) {
         sender.open(std::wstring(addr.begin(), addr.end()), argv[2], cancel);
         auto next = Clock::now();
         for (int i = 0; i < 800; i++) {
+            if (i == 0 || i == 400) sender.idle();
             Frame f;
             tone(f, i % 200);
             sender.push(f);

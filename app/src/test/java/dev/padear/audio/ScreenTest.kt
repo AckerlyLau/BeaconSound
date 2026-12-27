@@ -1,17 +1,23 @@
 package dev.padear.audio
 
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
@@ -24,18 +30,22 @@ class ScreenTest {
     @Test fun showsCodeAndLocksSettingsWhileWaiting() {
         var stop = false
         var settings = false
+        var reset = false
         ui.setContent {
             MaterialTheme {
                 ReceiverScreen(
                     Status(phase = Phase.WAITING, address = "192.168.1.27", code = "ABCDEFGH2345"),
-                    false, false, "跟随系统", {}, {}, {}, {}, {}, { stop = true },
-                    batteryExempt = false, onBatterySettings = { settings = true },
+                    false, false, {}, {}, {}, {}, { stop = true },
+                    batteryExempt = false, onBatterySettings = { settings = true }, onReset = { reset = true },
                 )
             }
         }
         ui.onNodeWithText("192.168.1.27").assertIsDisplayed()
         ui.onNodeWithText("ABCD EFGH 2345").assertIsDisplayed()
+        ui.onNodeWithText("重置").performClick()
+        assertTrue(reset)
         ui.onNodeWithText("蓝牙直连").assertIsNotEnabled()
+        ui.onNodeWithText("输出设备跟随系统设置").performScrollTo().assertHasNoClickAction()
         ui.onNodeWithText("后台保活").performScrollTo().assertIsDisplayed()
         ui.onNodeWithText("建议允许后台运行，防锁屏断连").performScrollTo().performClick()
         assertTrue(settings)
@@ -43,19 +53,75 @@ class ScreenTest {
         assertTrue(stop)
     }
 
+    @Test fun autoStartIsOptInAndStartsLanOncePerLaunch() {
+        val app = RuntimeEnvironment.getApplication()
+        val prefs = Prefs(app)
+        for (enabled in listOf(false, true)) {
+            prefs.autoStart = enabled
+            val activity = Robolectric.buildActivity(MainActivity::class.java).setup()
+            try {
+                ui.waitForIdle()
+                val started = shadowOf(app).nextStartedService
+                if (enabled) {
+                    assertEquals(ReceiverService::class.java.name, started.component!!.className)
+                    assertNull(started.getStringExtra(ReceiverService.COMPUTER))
+                } else assertNull(started)
+                activity.pause().resume()
+                ui.waitForIdle()
+                assertNull(shadowOf(app).nextStartedService)
+            } finally {
+                activity.pause().stop().destroy()
+            }
+        }
+    }
+
+    @Test fun pausedReceiverHasAResumeButtonWithoutStopping() {
+        var resumed = false
+        ui.setContent {
+            MaterialTheme {
+                ReceiverScreen(
+                    Status(phase = Phase.STANDBY, yielded = true, peer = "电脑"),
+                    false, false, {}, {}, {}, {}, {},
+                    batteryExempt = false, onBatterySettings = {}, onResumeAudio = { resumed = true },
+                )
+            }
+        }
+        ui.onNodeWithText("输出设备跟随系统设置").performScrollTo().assertHasNoClickAction()
+        ui.onNodeWithText("恢复接收").performScrollTo().performClick()
+        assertTrue(resumed)
+        ui.onNodeWithText("停止接收").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test fun backgroundDialogShowsStepsAndOptionalOverlay() {
+        var details = false
+        ui.setContent {
+            MaterialTheme {
+                BackgroundDialog(false, {}, { details = true }, false, {}, false, {}, "昨天 · 断开", {})
+            }
+        }
+        for (label in listOf("昨天 · 断开", "申请忽略电池优化", "ColorOS 17 · 一加平板", "打开应用时自动开始接收",
+            "1px 透明窗强力保活")) ui.onNodeWithText(label).performScrollTo().assertIsDisplayed()
+        ui.onNodeWithText("打开应用详情").performScrollTo().performClick()
+        assertTrue(details)
+    }
+
     @Test @Config(qualifiers = "zh-rCN-w1080dp-h680dp-land-mdpi")
-    fun tabletShowsRouteAndVolume() {
+    fun tabletShowsReadOnlySystemOutputAndVolume() {
+        var settings = false
         ui.setContent {
             MaterialTheme {
                 ReceiverScreen(
                     Status(phase = Phase.PLAYING, peer = "192.168.1.91", playingOn = "蓝牙 · Headphones"),
-                    false, false, "跟随系统", {}, {}, {}, {}, {}, {},
+                    false, false, {}, {}, { settings = true }, {}, {},
                     batteryExempt = true, onBatterySettings = {},
                 )
             }
         }
         ui.onNodeWithText("播放缓冲").assertIsDisplayed()
-        ui.onNodeWithText("蓝牙 · Headphones").assertIsDisplayed()
+        ui.onNodeWithText("当前输出").assertIsDisplayed()
+        ui.onNodeWithText("蓝牙 · Headphones").assertIsDisplayed().assertHasNoClickAction()
+        ui.onNodeWithText("蓝牙设置").performClick()
+        assertTrue(settings)
         ui.onNodeWithText("来自 192.168.1.91").assertIsDisplayed()
         ui.onNodeWithText("应用音量").performScrollTo().assertIsDisplayed()
         ui.onNodeWithText("已忽略电池优化").performScrollTo().assertIsDisplayed()

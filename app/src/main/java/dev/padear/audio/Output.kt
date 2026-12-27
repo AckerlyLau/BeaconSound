@@ -1,10 +1,8 @@
 package dev.padear.audio
 
-import android.annotation.SuppressLint
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
-import android.media.AudioManager
 import android.media.AudioRouting
 import android.media.AudioTrack
 import android.media.MediaCodec
@@ -16,19 +14,6 @@ import android.os.SystemClock
 import java.io.Closeable
 import java.nio.ByteBuffer
 
-// Newer device types are constants, only compared with types reported by this OS.
-@SuppressLint("InlinedApi")
-internal fun AudioManager.outputs() = getDevices(AudioManager.GET_DEVICES_OUTPUTS).filter {
-    it.type in setOf(
-        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLE_HEADSET,
-        AudioDeviceInfo.TYPE_BLE_SPEAKER, AudioDeviceInfo.TYPE_HEARING_AID,
-        AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_DEVICE,
-        AudioDeviceInfo.TYPE_USB_ACCESSORY, AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
-        AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
-        AudioDeviceInfo.TYPE_HDMI, AudioDeviceInfo.TYPE_LINE_ANALOG,
-    )
-}
-
 internal fun AudioDeviceInfo.label() = when (type) {
     AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "内置扬声器"
     AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_WIRED_HEADSET -> "有线耳机"
@@ -39,27 +24,6 @@ internal fun AudioDeviceInfo.label() = when (type) {
     else -> productName.toString()
 }
 
-internal data class AudioRoute(val id: Int, val type: Int, val name: String, val address: String = "") {
-    val bluetooth get() = when (type) {
-        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLE_HEADSET,
-        AudioDeviceInfo.TYPE_BLE_SPEAKER, AudioDeviceInfo.TYPE_HEARING_AID -> true
-        else -> false
-    }
-}
-
-internal fun AudioDeviceInfo.route() = AudioRoute(
-    id, type, productName.toString().trim(), if (Build.VERSION.SDK_INT >= 28) address else "",
-)
-
-internal fun routeMatches(expected: AudioRoute?, actual: AudioRoute?): Boolean {
-    if (expected == null) return true
-    if (actual == null) return false
-    if (expected.id == actual.id && expected.type == actual.type) return true
-    return expected.bluetooth && actual.bluetooth &&
-        ((expected.name.isNotBlank() && expected.name == actual.name) ||
-            (expected.address.isNotBlank() && expected.address.equals(actual.address, ignoreCase = true)))
-}
-
 internal val mediaAttributes by lazy {
     AudioAttributes.Builder()
         .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -67,30 +31,23 @@ internal val mediaAttributes by lazy {
         .build()
 }
 
-internal class PlaybackError(message: String) : Exception(message)
-
-/** Playback reads a single snapshot published by the routing callback. */
+/** The system owns media routing. Route notifications only update the display. */
 internal class Output(
     private val active: () -> Boolean,
     private val gain: () -> Float,
-    private val report: (AudioDeviceInfo?, Float) -> Unit,
+    private val onRoute: (String) -> Unit,
+    private val onPeak: (Float) -> Unit,
 ) : Closeable {
     private val info = MediaCodec.BufferInfo()
     private var decoder: MediaCodec? = null
     private var track: AudioTrack? = null
     private var timestampUs = 0L
     private var lastReport = 0L
-    private var expected: AudioRoute? = null
-    private data class Routing(val device: AudioDeviceInfo?, val matches: Boolean)
-    @Volatile private var routing = Routing(null, false)
     private val listener = AudioRouting.OnRoutingChangedListener { updateRoute(it) }
-    private var mismatchSince = 0L
     private var lastGain = -1f
 
     @Synchronized private fun updateRoute(source: AudioRouting) {
-        if (source !== track) return
-        val device = source.routedDevice
-        routing = Routing(device, routeMatches(expected, device?.route()))
+        if (source === track) onRoute(source.routedDevice?.label().orEmpty())
     }
 
     private fun startDecoder() {
@@ -105,7 +62,7 @@ internal class Output(
         codec.start()
     }
 
-    fun start(device: AudioDeviceInfo?, bluetooth: Boolean, stable: Boolean) {
+    fun start(bluetooth: Boolean, stable: Boolean) {
         if (bluetooth) startDecoder()
         val channels = AudioFormat.CHANNEL_OUT_STEREO
         val encoding = AudioFormat.ENCODING_PCM_16BIT
@@ -124,15 +81,11 @@ internal class Output(
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
         track = player
-        if (device != null && !player.setPreferredDevice(device)) {
-            throw PlaybackError("无法选择播放设备，请切换为跟随系统")
-        }
         if (Build.VERSION.SDK_INT >= 31 && !bluetooth) {
             player.setStartThresholdInFrames(minOf(player.bufferSizeInFrames, if (stable) 2880 else 720))
         }
-        expected = device?.route()
-        // Do not send audible PCM to the speaker while a preferred headset is being routed.
-        player.setVolume(if (device == null) gain() else 0f)
+        lastGain = gain()
+        player.setVolume(lastGain)
         player.play()
         player.addOnRoutingChangedListener(listener, Handler(Looper.getMainLooper()))
         updateRoute(player)
@@ -189,19 +142,13 @@ internal class Output(
     private fun write(pcm: ByteBuffer) {
         val player = checkNotNull(track)
         val now = SystemClock.elapsedRealtime()
-        val route = routing
-        val wrongRoute = !route.matches
-        if (wrongRoute) {
-            if (mismatchSince == 0L) mismatchSince = now
-            if (now - mismatchSince >= 2500) throw PlaybackError("系统未切换到指定设备，请检查媒体输出")
-        } else mismatchSince = 0L
-        val currentGain = if (wrongRoute) 0f else gain()
+        val currentGain = gain()
         if (lastGain != currentGain) {
             player.setVolume(currentGain)
             lastGain = currentGain
         }
         if (now - lastReport >= 50) {
-            report(route.device, Stream.peak(pcm) * currentGain)
+            onPeak(Stream.peak(pcm) * currentGain)
             lastReport = now
         }
         while (pcm.hasRemaining() && active()) {

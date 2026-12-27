@@ -34,8 +34,8 @@ internal class TestSender(port: Int) : Closeable {
         return pkt.data.copyOf(pkt.length)
     }
 
-    fun query(code: String, id: Long = 723): ByteArray {
-        send("PEQ1".toByteArray())
+    fun query(code: String, id: Long = 723, discover: Boolean = false): ByteArray {
+        send(if (discover) "PED1".toByteArray() + discoverTag(code) else "PEQ1".toByteArray())
         val reply = receive()
         assertEquals(20, reply.size)
         assertEquals("PES1", String(reply, 0, 4))
@@ -67,6 +67,39 @@ internal class TestSender(port: Int) : Closeable {
 class LanTest {
     private val local = InetAddress.getByName("127.0.0.1")
     private fun withSender(port: Int, test: TestSender.() -> Unit) = TestSender(port).use(test)
+
+    @Test fun wildcardDiscoveryRequiresTheCodeAndIdleAcknowledgesBeforePcmResumes() {
+        val code = "ABCDEFGHJKLM"
+        assertEquals("8abc48dd6652094e0a3ab1e76b65061f", discoverTag(code).joinToString("") { "%02x".format(it) })
+        Lan(port = 0, code = code).use { listener ->
+            val events = mutableListOf<String>()
+            val run = FutureTask {
+                listener.listen({ events += "connected" }, { events += it.first().toString() }, { events += "idle" })
+            }
+            thread(isDaemon = true) { run.run() }
+            DatagramSocket().use { socket ->
+                socket.soTimeout = 180
+                val wrong = "PED1".toByteArray() + discoverTag("ABCDEFGHJKLN")
+                socket.send(DatagramPacket(wrong, wrong.size, local, listener.localPort))
+                assertThrows(java.net.SocketTimeoutException::class.java) {
+                    socket.receive(DatagramPacket(ByteArray(32), 32))
+                }
+            }
+            withSender(listener.localPort) {
+                query(code, discover = true)
+                play()
+                send(packet(2, ByteArray(PCM_SIZE) { 7 }))
+                val idle = packet(3, "IDLE".toByteArray())
+                send(idle)
+                assertArrayEquals(packet(3 or Int.MIN_VALUE, Stream.ready), receive())
+                send(idle)
+                send(packet(4, ByteArray(PCM_SIZE) { 8 }))
+                send(packet(5, "STOP".toByteArray()))
+                run.get(3, TimeUnit.SECONDS)
+                assertEquals(listOf("connected", "7", "idle", "8"), events)
+            }
+        }
+    }
 
     @Test fun cipherReuseSurvivesAnInvalidPacketBetweenValidPackets() {
         val session = SessionKey("ABCDEFGHJKLM", ByteArray(16))
@@ -151,6 +184,16 @@ class LanTest {
         }
     }
 
+    @Test fun pcmOvertakingAnIdleHeartbeatStillWakesTheOutputExactlyOnce() {
+        val events = mutableListOf<String>()
+        val window = PcmWindow { events += "pcm" }
+        window.probe(1)
+        window.add(3, ByteArray(PCM_SIZE), 0)
+        window.idle(2, 1_000_000) { events += "idle" }
+        assertEquals(listOf("idle", "pcm"), events)
+        assertTrue(window.seen(3))
+    }
+
     @Test fun twoEarlyFramesWaitForPredecessorAndDrainInOrder() {
         val received = mutableListOf<Int>()
         val window = PcmWindow { received.add(it.first().toInt()) }
@@ -194,12 +237,13 @@ class LanTest {
         assumeTrue(!exe.isNullOrBlank())
         Lan(local).use { listener ->
             var count = 0
+            val idleAt = mutableListOf<Int>()
             var peak = 0f
             val run = FutureTask {
                 listener.listen({}, {
                     count++
                     peak = maxOf(peak, Stream.peak(ByteBuffer.wrap(it)))
-                })
+                }, { idleAt += count })
             }
             thread(isDaemon = true) { run.run() }
             val process = ProcessBuilder(exe, local.hostAddress, listener.code).inheritIO().start()
@@ -207,6 +251,7 @@ class LanTest {
                 assertTrue(process.waitFor(30, TimeUnit.SECONDS))
                 assertEquals(0, process.exitValue())
                 run.get(5, TimeUnit.SECONDS)
+                assertEquals(listOf(0, 400), idleAt)
                 assertEquals(800, count)
                 assertTrue(peak in 0.09f..0.11f)
             } finally {
