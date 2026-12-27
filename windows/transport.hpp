@@ -7,15 +7,6 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <ws2bth.h>
-// Some MinGW qos2.h versions use the flow ID types before declaring them.
-#ifdef __MINGW32__
-using QOS_FLOWID = UINT32;
-using PQOS_FLOWID = QOS_FLOWID*;
-#endif
-#include <qos2.h>
-#ifndef QOS_NON_ADAPTIVE_FLOW
-#define QOS_NON_ADAPTIVE_FLOW 0x00000002
-#endif
 #include <bluetoothapis.h>
 #include <bcrypt.h>
 #include <opus.h>
@@ -133,6 +124,10 @@ inline std::vector<ULONG> broadcastTargets(SOCKET socket) {
     return targets;
 }
 
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
+
 // Only load optional scheduling/network services from System32. Wine may expose stubs.
 class SystemLibrary {
     HMODULE module = nullptr;
@@ -151,18 +146,24 @@ public:
 };
 
 class AudioQos {
+    struct Version { USHORT major, minor; };
+    using CreateFn = BOOL (WINAPI*)(Version*, PHANDLE);
+    using AddFn = BOOL (WINAPI*)(HANDLE, SOCKET, PSOCKADDR, DWORD, DWORD, UINT32*);
+    using CloseFn = BOOL (WINAPI*)(HANDLE);
+    static constexpr DWORD audioVideo = 3;          // QOSTrafficTypeAudioVideo
+    static constexpr DWORD nonAdaptive = 0x00000002; // QOS_NON_ADAPTIVE_FLOW
     SystemLibrary library{L"qwave.dll"};
     HANDLE handle = nullptr;
-    decltype(&QOSCloseHandle) close = library.get<decltype(&QOSCloseHandle)>("QOSCloseHandle");
+    CloseFn close = library.get<CloseFn>("QOSCloseHandle");
 public:
     explicit AudioQos(SOCKET socket) {
-        auto create = library.get<decltype(&QOSCreateHandle)>("QOSCreateHandle");
-        auto add = library.get<decltype(&QOSAddSocketToFlow)>("QOSAddSocketToFlow");
-        QOS_VERSION version{1, 0};
-        QOS_FLOWID flow = 0;
+        auto create = library.get<CreateFn>("QOSCreateHandle");
+        auto add = library.get<AddFn>("QOSAddSocketToFlow");
+        Version version{1, 0};
+        UINT32 flow = 0;
         HANDLE service = nullptr;
         if (create && add && close && create(&version, &service)) {
-            if (add(service, socket, nullptr, QOSTrafficTypeAudioVideo, QOS_NON_ADAPTIVE_FLOW, &flow))
+            if (add(service, socket, nullptr, audioVideo, nonAdaptive, &flow))
                 handle = service;
             else close(service);
         }

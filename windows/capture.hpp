@@ -1,6 +1,5 @@
 #pragma once
 #include "audio_route.hpp"
-#include <avrt.h>
 #include <mmreg.h>
 #include <chrono>
 #include <cmath>
@@ -112,14 +111,15 @@ public:
 };
 
 class CapturePriority {
+    using EnterFn = HANDLE (WINAPI*)(LPCWSTR, LPDWORD);
+    using RevertFn = BOOL (WINAPI*)(HANDLE);
     SystemLibrary avrt{L"avrt.dll"};
     HANDLE task = nullptr;
-    decltype(&AvRevertMmThreadCharacteristics) revert =
-        avrt.get<decltype(&AvRevertMmThreadCharacteristics)>("AvRevertMmThreadCharacteristics");
+    RevertFn revert = avrt.get<RevertFn>("AvRevertMmThreadCharacteristics");
     int previous = GetThreadPriority(GetCurrentThread());
 public:
     CapturePriority() {
-        auto enter = avrt.get<decltype(&AvSetMmThreadCharacteristicsW)>("AvSetMmThreadCharacteristicsW");
+        auto enter = avrt.get<EnterFn>("AvSetMmThreadCharacteristicsW");
         DWORD index = 0;
         if (enter && revert) task = enter(L"Pro Audio", &index);
         if (previous != THREAD_PRIORITY_ERROR_RETURN)
