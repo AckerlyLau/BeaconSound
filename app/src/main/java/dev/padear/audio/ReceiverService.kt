@@ -70,6 +70,7 @@ class ReceiverService : Service() {
         const val RESUME = "dev.padear.audio.RESUME"
         const val RESET = "dev.padear.audio.RESET"
         const val OVERLAY = "dev.padear.audio.OVERLAY"
+        const val MIX_AUDIO = "dev.padear.audio.MIX_AUDIO"
         const val TEMP_CODE = "temporary_code"
         const val COMPUTER = "computer"
         const val STABLE = "stable"
@@ -80,7 +81,7 @@ class ReceiverService : Service() {
         @Volatile internal var appVisible = false
         private val state = MutableStateFlow(Status())
         internal val status = state.asStateFlow()
-        internal val volume = MutableStateFlow(0.75f)
+        internal val volume = MutableStateFlow(1f)
         private val levels = MutableStateFlow(List(40) { 0f })
         internal val history = levels.asStateFlow()
     }
@@ -97,6 +98,7 @@ class ReceiverService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        volume.value = prefs.volume
         notifications.createNotificationChannel(
             NotificationChannel(CHANNEL, "音频接收", NotificationManager.IMPORTANCE_LOW)
         )
@@ -108,12 +110,13 @@ class ReceiverService : Service() {
     override fun onBind(intent: Intent?) = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action in listOf(RESUME, RESET, OVERLAY)) {
+        if (intent?.action in listOf(RESUME, RESET, OVERLAY, MIX_AUDIO)) {
             val session = current ?: run { stopSelf(startId); return START_NOT_STICKY }
             when (intent?.action) {
-                RESUME -> session.yieldOutput(false)
+                RESUME -> session.yieldOutput(Pause.NONE)
                 RESET -> session.resetCode()
                 OVERLAY -> overlay.update(prefs.overlay)
+                MIX_AUDIO -> session.updateMix()
             }
             return START_NOT_STICKY
         }
@@ -133,8 +136,8 @@ class ReceiverService : Service() {
                 media = player
                 player.setCallback(object : MediaSession.Callback() {
                     override fun onStop() { if (media === player) finish("") }
-                    override fun onPause() { if (media === player) current?.yieldOutput(true) }
-                    override fun onPlay() { if (media === player) current?.yieldOutput(false) }
+                    override fun onPause() { if (media === player) current?.yieldOutput(Pause.USER) }
+                    override fun onPlay() { if (media === player) current?.yieldOutput(Pause.NONE) }
                 }, main)
                 updateMedia("正在准备接收")
                 player.isActive = true
@@ -253,13 +256,18 @@ class ReceiverService : Service() {
         super.onDestroy()
     }
 
+    private enum class Pause { NONE, USER, FOCUS }
+
     private inner class Session(@Volatile var config: Status, val computer: String?, @Volatile var code: String) : Closeable {
         private val closed = AtomicBoolean(false)
         private val sockets = mutableListOf<Closeable>()
         @Volatile private var packets = LivePackets(config.bluetooth, config.stable)
         @Volatile private var playback: Playback? = null
         @Volatile private var listener: Lan? = null
-        @Volatile private var yielded = false
+        @Volatile private var pause = Pause.NONE
+        private val yielded get() = pause != Pause.NONE
+        private val focusLock = Any()
+        private var mixAudio = prefs.mixAudio
         @Volatile private var retryOutputAt = 0L
         private var peer = ""
 
@@ -529,12 +537,16 @@ class ReceiverService : Service() {
 
         private fun connected(name: String) {
             peer = name
-            yielded = false
+            pause = Pause.NONE
             post { standby() }
         }
 
         private fun standby(
-            text: String = if (yielded) "其他应用正在播放，已暂停接收" else "已连接 · 电脑静音中（已释放音频通道）",
+            text: String = when (pause) {
+                Pause.USER -> "已暂停接收"
+                Pause.FOCUS -> "其他应用正在播放，已暂停接收"
+                Pause.NONE -> "已连接 · 电脑静音中（已释放音频通道）"
+            },
         ) {
             levels.value = List(40) { 0f }
             val current = state.value
@@ -545,21 +557,31 @@ class ReceiverService : Service() {
         }
 
         // Media controls and focus callbacks run on main. Only the receiver thread joins a worker.
-        fun yieldOutput(pause: Boolean) {
+        fun yieldOutput(reason: Pause) {
             if (state.value.phase != Phase.PLAYING && state.value.phase != Phase.STANDBY) return
-            if (pause == yielded) return
-            yielded = pause
-            if (pause) {
+            if (pause == reason) return
+            pause = reason
+            if (yielded) {
                 playback?.deactivate()
                 packets.clear()
             }
             standby()
         }
 
+        // Serialize a live switch with first-frame focus acquisition and worker cleanup.
+        fun updateMix() = synchronized(focusLock) {
+            mixAudio = prefs.mixAudio
+            if (mixAudio && pause == Pause.FOCUS) yieldOutput(Pause.NONE)
+            val stream = playback ?: return@synchronized
+            if (!stream.active()) return@synchronized
+            if (!stream.syncFocus()) yieldOutput(Pause.FOCUS)
+            else if (state.value.phase == Phase.PLAYING) stream.showPlaying()
+        }
+
         private fun idle() {
             if (playback == null && !yielded) return
             stopStream()
-            yielded = false
+            pause = Pause.NONE
             post { standby() }
         }
 
@@ -568,13 +590,16 @@ class ReceiverService : Service() {
             if (playback?.active() != true) {
                 if (SystemClock.elapsedRealtime() < retryOutputAt) return
                 stopStream()
-                val stream = Playback(peer)
-                playback = stream
-                if (!stream.start()) {
-                    playback = null
-                    yielded = true
-                    post { standby() }
-                    return
+                synchronized(focusLock) {
+                    if (yielded || closed.get()) return
+                    val stream = Playback(peer)
+                    if (!stream.syncFocus()) {
+                        pause = Pause.FOCUS
+                        post { standby() }
+                        return
+                    }
+                    playback = stream
+                    stream.start()
                 }
             }
             if (!yielded) packets.add(packet)
@@ -591,16 +616,40 @@ class ReceiverService : Service() {
             @Volatile private var streamActive = true
             @Volatile private var duck = 1f
             private var worker: Thread? = null
-            private val focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                .setAudioAttributes(audioAttributes(config.stable))
-                .setOnAudioFocusChangeListener(::focusChanged, main).build()
+            @Volatile private var focus: AudioFocusRequest? = null
 
             fun active() = streamActive && !closed.get() && !yielded
+
+            fun syncFocus(): Boolean {
+                if (mixAudio) {
+                    releaseFocus()
+                    duck = 1f
+                    return true
+                }
+                if (focus != null) return true
+                lateinit var request: AudioFocusRequest
+                request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(audioAttributes(config.stable))
+                    .setOnAudioFocusChangeListener({ change ->
+                        // A callback already queued for an abandoned request must stay inert.
+                        if (focus === request) focusChanged(change)
+                    }, main).build()
+                val granted = try { audio.requestAudioFocus(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED }
+                    catch (_: RuntimeException) { false }
+                if (granted) focus = request
+                return granted
+            }
+
+            private fun releaseFocus() {
+                val held = focus ?: return
+                focus = null
+                audio.abandonAudioFocusRequest(held)
+            }
 
             private fun focusChanged(change: Int) {
                 if (current !== this@Session || playback !== this || !active()) return
                 duck = when (change) {
-                    AudioManager.AUDIOFOCUS_LOSS -> return yieldOutput(true)
+                    AudioManager.AUDIOFOCUS_LOSS -> return yieldOutput(Pause.FOCUS)
                     AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> 0f
                     AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> 0.2f
                     AudioManager.AUDIOFOCUS_GAIN -> 1f
@@ -609,15 +658,12 @@ class ReceiverService : Service() {
                 if (state.value.phase == Phase.PLAYING && state.value.paused != (duck == 0f)) showPlaying()
             }
 
-            private fun showPlaying() {
+            fun showPlaying() {
                 state.value = state.value.copy(phase = Phase.PLAYING, peer = name, paused = duck == 0f, yielded = false, message = "")
                 updateNotice(if (duck == 0f) "暂时静音 · $name" else "正在接收 · $name")
             }
 
-            fun start(): Boolean {
-                val granted = try { audio.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED }
-                    catch (_: RuntimeException) { false }
-                if (!granted) return false
+            fun start() {
                 worker = thread(name = "PadEar output") {
                     try {
                         if (!active()) return@thread
@@ -638,10 +684,9 @@ class ReceiverService : Service() {
                             if (playback === this && !yielded) standby("系统媒体输出暂不可用，正在重试")
                         }
                     } finally {
-                        audio.abandonAudioFocusRequest(focus)
+                        synchronized(focusLock) { releaseFocus() }
                     }
                 }
-                return true
             }
 
             private fun reportLatency(bufferMs: Int, outputMs: Int) = post {

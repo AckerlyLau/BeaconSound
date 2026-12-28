@@ -49,6 +49,7 @@ internal class Output(
     private val stamp = AudioTimestamp()
     private val meter = PlayoutMeter()
     private val resampler = MicroResampler()
+    private val stage = GainStage()
     private lateinit var regulator: PlayoutRegulator
     private val listener = AudioRouting.OnRoutingChangedListener { updateRoute(it) }
     private var lastGain = -1f
@@ -96,7 +97,7 @@ internal class Output(
             if (Build.VERSION.SDK_INT >= 31)
                 player.setStartThresholdInFrames(minOf(player.bufferSizeInFrames, if (stable) 2400 else 480))
         }
-        lastGain = gain()
+        lastGain = gain().coerceAtMost(1f)
         player.setVolume(lastGain)
         player.play()
         lastLatency = SystemClock.elapsedRealtime()
@@ -118,8 +119,9 @@ internal class Output(
                 if (player.bufferSizeInFrames < needed) player.setBufferSizeInFrames(needed)
             }
             val pcm = resampler.process(packet, frames)
-            if (frames > 0) write(player, frames * 4, { Stream.peak(pcm, frames * 4) }) { offset, size ->
-                player.write(pcm, offset, size, AudioTrack.WRITE_NON_BLOCKING)
+            if (frames > 0) {
+                val level = gain()
+                writePcm(player, stage.process(pcm, frames * 4, level), frames * 4, level)
             }
             reportLatency(player, started)
             return
@@ -161,7 +163,10 @@ internal class Output(
                             pcm.position(info.offset)
                             pcm.limit(info.offset + info.size)
                             val player = checkNotNull(track)
-                            write(player, pcm.remaining(), { Stream.peak(pcm) }) { _, size ->
+                            val level = gain()
+                            val boosted = stage.process(pcm, level)
+                            if (boosted != null) writePcm(player, boosted, info.size, level)
+                            else write(player, info.size, level, { Stream.peak(pcm) }) { _, size ->
                                 player.write(pcm, size, AudioTrack.WRITE_NON_BLOCKING)
                             }
                         }
@@ -182,17 +187,23 @@ internal class Output(
         onLatency(meter.bufferMs, output)
     }
 
+    private fun writePcm(player: AudioTrack, pcm: ByteArray, bytes: Int, level: Float) {
+        write(player, bytes, level, { Stream.peak(pcm, bytes) }) { offset, size ->
+            player.write(pcm, offset, size, AudioTrack.WRITE_NON_BLOCKING)
+        }
+    }
+
     private inline fun write(
-        player: AudioTrack, bytes: Int, peak: () -> Float, transfer: (Int, Int) -> Int,
+        player: AudioTrack, bytes: Int, level: Float, peak: () -> Float, transfer: (Int, Int) -> Int,
     ) {
         val now = SystemClock.elapsedRealtime()
-        val currentGain = gain()
+        val currentGain = level.coerceAtMost(1f)
         if (lastGain != currentGain) {
             player.setVolume(currentGain)
             lastGain = currentGain
         }
         if (now - lastReport >= 50) {
-            onPeak(peak() * currentGain)
+            onPeak((peak() * currentGain).coerceIn(0f, 1f))
             lastReport = now
         }
         var offset = 0

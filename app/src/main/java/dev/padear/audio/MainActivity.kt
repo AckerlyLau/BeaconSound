@@ -45,6 +45,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         volumeControlStream = AudioManager.STREAM_MUSIC
+        ReceiverService.volume.value = prefs.volume
         val interrupted = prefs.detectInterrupted(ReceiverService.status.value.running)
         setContent {
             MaterialTheme(colorScheme = lightColorScheme(primary = Teal, surface = Color.White)) {
@@ -138,6 +139,8 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun App(opened: Boolean, interrupted: Boolean) {
         val status by ReceiverService.status.collectAsStateWithLifecycle()
+        val volume by ReceiverService.volume.collectAsStateWithLifecycle()
+        var mixAudio by remember { mutableStateOf(prefs.mixAudio) }
         var bluetooth by rememberSaveable { mutableStateOf(status.bluetooth) }
         var stable by rememberSaveable { mutableStateOf(status.stable) }
         var dialog by rememberSaveable { mutableStateOf("") }
@@ -210,6 +213,12 @@ class MainActivity : ComponentActivity() {
             onReset = { if (active) control(ReceiverService.RESET) else idleCode = prefs.resetCode() },
             onResumeAudio = { control(ReceiverService.RESUME) },
             version = version, rememberCode = rememberCode, onRememberCode = { prefs.rememberCode = it; rememberCode = it },
+            volume = volume, onVolume = { ReceiverService.volume.value = it; prefs.volume = it },
+            mixAudio = mixAudio, onMixAudio = {
+                mixAudio = it
+                prefs.mixAudio = it
+                if (ReceiverService.status.value.running) control(ReceiverService.MIX_AUDIO)
+            },
         )
 
         val request = status.request

@@ -14,6 +14,7 @@ import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
+import android.media.MediaFormat
 import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
@@ -45,6 +46,7 @@ import org.robolectric.shadow.api.Shadow
 import org.robolectric.shadows.AudioDeviceInfoBuilder
 import org.robolectric.shadows.ShadowAudioTrack
 import org.robolectric.shadows.ShadowBluetoothServerSocket
+import org.robolectric.shadows.ShadowMediaCodec
 import org.robolectric.shadows.ShadowMediaSession
 import org.robolectric.shadows.ShadowNetwork
 import org.robolectric.shadows.ShadowNetworkCapabilities
@@ -103,7 +105,8 @@ class PlaybackTest {
         }
     }
 
-    private fun withReceiver(test: (ReceiverService, RecordingSession) -> Unit) {
+    private fun withReceiver(mixAudio: Boolean? = null, test: (ReceiverService, RecordingSession) -> Unit) {
+        if (mixAudio != null) Prefs(RuntimeEnvironment.getApplication()).mixAudio = mixAudio
         val controller = Robolectric.buildService(ReceiverService::class.java).create()
         val service = controller.get()
         val wifi = shadowOf(service.applicationContext.getSystemService(WifiManager::class.java)!!)
@@ -130,7 +133,7 @@ class PlaybackTest {
     }
 
     @Test fun disconnectAndTimeoutReturnToStandbyWithSameCodeButNoOldFocusOrFrames() {
-        withReceiver { service, media ->
+        withReceiver(mixAudio = false) { service, media ->
             val status = ReceiverService.status
             val ready = status.value
             val audio = shadowOf(service.getSystemService(AudioManager::class.java)!!)
@@ -304,8 +307,139 @@ class PlaybackTest {
         }
     }
 
-    @Test fun idleAndFocusLossReleaseOutputAndAllowPlaybackToResume() {
+    private fun ReceiverService.setMix(enabled: Boolean) {
+        Prefs(this).mixAudio = enabled
+        onStartCommand(Intent(ReceiverService.MIX_AUDIO), 0, 2)
+    }
+
+    @Test fun defaultMixPlaysWithoutRequestingOrAbandoningFocusAndRespectsManualPause() {
         withReceiver { service, media ->
+            val status = ReceiverService.status
+            val audio = shadowOf(service.getSystemService(AudioManager::class.java)!!)
+            audio.setNextFocusRequestResponse(AudioManager.AUDIOFOCUS_REQUEST_FAILED)
+            TestSender(PORT).use { sender ->
+                sender.query(status.value.code)
+                sender.play()
+                await { status.value.phase == Phase.STANDBY }
+                sender.send(sender.packet(2, ByteArray(PCM_SIZE) { 7 }))
+                await { status.value.phase == Phase.PLAYING }
+                assertNull(audio.lastAudioFocusRequest)
+                media.controls.onPause()
+                service.setMix(false)
+                service.setMix(true)
+                assertTrue(status.value.yielded)
+                assertEquals(PlaybackState.STATE_PAUSED, media.state)
+                media.controls.onPlay()
+                sender.send(sender.packet(3, ByteArray(PCM_SIZE) { 7 }))
+                await { status.value.phase == Phase.PLAYING }
+                sender.send(sender.packet(4, "IDLE".toByteArray()))
+                assertArrayEquals(sender.packet(4 or Int.MIN_VALUE, Stream.ready), sender.receive())
+                await { status.value.phase == Phase.STANDBY }
+                service.setMix(false)
+                assertNull(audio.lastAudioFocusRequest)
+                assertNull(audio.lastAbandonedAudioFocusRequest)
+                assertTrue(media.live)
+            }
+        }
+    }
+
+    @Test fun switchingMixRestoresDuckedAudioAndIgnoresStaleFocusOnTheSameTrack() {
+        Prefs(RuntimeEnvironment.getApplication()).volume = 2f
+        withReceiver(mixAudio = false) { service, media ->
+            val audio = shadowOf(service.getSystemService(AudioManager::class.java)!!)
+            val status = ReceiverService.status
+            val tracks = CopyOnWriteArrayList<AudioTrack>()
+            val callback = ShadowAudioTrack.OnAudioDataWrittenListener { track, _, _ -> tracks.add(track) }
+            ShadowAudioTrack.addAudioDataListener(callback)
+            try {
+                TestSender(PORT).use { sender ->
+                    sender.query(status.value.code)
+                    sender.play()
+                    val pcm = ByteArray(PCM_SIZE) { if (it % 2 == 0) 0 else 32 } // 25% of full scale.
+                    var seq = 1
+                    fun frame(peak: Float) {
+                        SystemClock.sleep(60)
+                        sender.send(sender.packet(++seq, pcm))
+                        await { tracks.size == seq - 1 && status.value.phase == Phase.PLAYING }
+                        shadowOf(Looper.getMainLooper()).idle()
+                        assertSame(tracks.first(), tracks.last())
+                        assertEquals(peak, ReceiverService.history.value.last(), 0f)
+                    }
+                    frame(0.5f)
+                    val original = audio.lastAudioFocusRequest
+                    original.listener.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK)
+                    frame(0.1f)
+                    original.listener.onAudioFocusChange(AudioManager.AUDIOFOCUS_GAIN)
+                    frame(0.5f)
+                    original.listener.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+                    frame(0f)
+                    assertTrue(status.value.paused)
+                    service.setMix(true)
+                    assertSame(original.audioFocusRequest, audio.lastAbandonedAudioFocusRequest)
+                    assertFalse(status.value.paused)
+                    assertEquals(PlaybackState.STATE_PLAYING, media.state)
+                    original.listener.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS)
+                    frame(0.5f)
+                    service.setMix(false)
+                    val current = audio.lastAudioFocusRequest
+                    assertNotSame(original.audioFocusRequest, current.audioFocusRequest)
+                    original.listener.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+                    frame(0.5f)
+                    current.listener.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK)
+                    frame(0.1f)
+                    service.setMix(true)
+                    frame(0.5f)
+                    ReceiverService.volume.value = 4f
+                    frame(30309 / 32768f) // 0.925 after limiting, quantized to PCM16.
+                    ReceiverService.volume.value = 0f
+                    frame(0f)
+                }
+            } finally {
+                ShadowAudioTrack.removeAudioDataListener(callback)
+            }
+        }
+    }
+
+    @Test fun enablingMixResumesAfterFocusLossOrRefusalWithoutAnotherHandshake() {
+        withReceiver(mixAudio = false) { service, media ->
+            val audio = shadowOf(service.getSystemService(AudioManager::class.java)!!)
+            val status = ReceiverService.status
+            val code = status.value.code
+            TestSender(PORT).use { sender ->
+                sender.query(code)
+                sender.play()
+                fun sound(seq: Int) {
+                    sender.send(sender.packet(seq, ByteArray(PCM_SIZE) { 1 }))
+                    await { status.value.phase == Phase.PLAYING }
+                    assertEquals(code, status.value.code)
+                    assertFalse(status.value.yielded)
+                }
+                sound(2)
+                val first = audio.lastAudioFocusRequest
+                first.listener.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS)
+                assertTrue(status.value.yielded)
+                service.setMix(true)
+                sound(3)
+                assertSame(first.audioFocusRequest, audio.lastAbandonedAudioFocusRequest)
+                audio.setNextFocusRequestResponse(AudioManager.AUDIOFOCUS_REQUEST_FAILED)
+                service.setMix(false)
+                assertTrue(status.value.yielded)
+                assertEquals(Phase.STANDBY, status.value.phase)
+                assertEquals(PlaybackState.STATE_PAUSED, media.state)
+                assertFalse(shadowOf(service).isStoppedBySelf)
+                service.setMix(true)
+                sound(4)
+                sender.send(sender.packet(5, "IDLE".toByteArray()))
+                assertArrayEquals(sender.packet(5 or Int.MIN_VALUE, Stream.ready), sender.receive())
+                await { status.value.phase == Phase.STANDBY }
+                assertSame(first.audioFocusRequest, audio.lastAbandonedAudioFocusRequest)
+                assertTrue(media.live)
+            }
+        }
+    }
+
+    @Test fun idleAndFocusLossReleaseOutputAndAllowPlaybackToResume() {
+        withReceiver(mixAudio = false) { service, media ->
             val status = ReceiverService.status
             val audio = shadowOf(service.getSystemService(AudioManager::class.java)!!)
             TestSender(PORT).use { sender ->
@@ -344,7 +478,7 @@ class PlaybackTest {
     }
 
     @Test fun focusDenialYieldsUntilResumedAndIdleReleasesTheActualTrack() {
-        withReceiver { service, media ->
+        withReceiver(mixAudio = false) { service, media ->
             val audio = shadowOf(service.getSystemService(AudioManager::class.java)!!)
             val status = ReceiverService.status
             val written = AtomicReference<AudioTrack>()
@@ -409,6 +543,27 @@ class PlaybackTest {
             media.controls.onStop()
             assertTrue(manager.views.isEmpty())
         }
+    }
+
+    @Test fun volumeAndMixPreferencesSurviveRecreationAndClampOnReadAndWrite() {
+        val app = RuntimeEnvironment.getApplication()
+        val prefs = Prefs(app)
+        assertEquals(1f, prefs.volume, 0f)
+        assertTrue(prefs.mixAudio)
+        val data = app.getSharedPreferences("padear", Service.MODE_PRIVATE)
+        prefs.volume = -1f
+        assertEquals(0f, data.getFloat("volume", -1f), 0f)
+        prefs.volume = 8f
+        assertEquals(4f, data.getFloat("volume", -1f), 0f)
+        data.edit().putFloat("volume", 10f).apply()
+        assertEquals(4f, Prefs(app).volume, 0f)
+        data.edit().putFloat("volume", -1f).apply()
+        assertEquals(0f, Prefs(app).volume, 0f)
+        prefs.volume = 2.4f
+        prefs.mixAudio = false
+        assertFalse(Prefs(app).mixAudio)
+        assertEquals(2.4f, Prefs(app).volume, 0f)
+        withReceiver { _, _ -> assertEquals(2.4f, ReceiverService.volume.value, 0f) }
     }
 
     @Test fun interruptedProcessAndPairingPreferences() {
@@ -596,7 +751,7 @@ class PlaybackTest {
         val stable = audioAttributes(true)
         assertEquals(AudioAttributes.USAGE_MEDIA, stable.usage)
         assertEquals(AudioAttributes.CONTENT_TYPE_MUSIC, stable.contentType)
-        withReceiver { service, _ ->
+        withReceiver(mixAudio = false) { service, _ ->
             val status = ReceiverService.status
             val audio = shadowOf(service.getSystemService(AudioManager::class.java)!!)
             TestSender(PORT).use { pc ->
@@ -646,6 +801,44 @@ class PlaybackTest {
             assertArrayEquals(packet + packet, received.toByteArray())
         } finally {
             ShadowAudioTrack.removeAudioDataListener(callback)
+        }
+    }
+
+    @Test fun lanAndDecodedOpusWriteTheSameLimitedSamplesThenReturnToDirectPcm() {
+        val opus = byteArrayOf(1, 2, 3)
+        val pcm = ByteArray(Stream.PCM_BYTES) { if (it % 2 == 0) 0 else 32 }
+        val received = ByteArrayOutputStream()
+        val callback = ShadowAudioTrack.OnAudioDataWrittenListener { _, bytes, _ -> received.write(bytes) }
+        ShadowMediaCodec.addDecoder(MediaFormat.MIMETYPE_AUDIO_OPUS,
+            ShadowMediaCodec.CodecConfig(1275, pcm.size) { input, output ->
+                assertArrayEquals(opus, ByteArray(input.remaining()).also { input.get(it) })
+                output.put(pcm)
+            })
+        ShadowAudioTrack.addAudioDataListener(callback)
+        try {
+            for (bluetooth in listOf(false, true)) {
+                val bytes = if (bluetooth) pcm.size else PCM_SIZE
+                val packet = if (bluetooth) opus else pcm.copyOf(bytes)
+                val peaks = mutableListOf<Float>()
+                var level = 4f
+                received.reset()
+                Output({ true }, { level }, {}, { peaks += it }).use {
+                    it.start(bluetooth, stable = false)
+                    SystemClock.sleep(60)
+                    it.play(packet)
+                    level = 0.5f
+                    SystemClock.sleep(60)
+                    it.play(packet)
+                }
+                val written = received.toByteArray()
+                assertEquals(bytes * 2, written.size)
+                for (i in 0 until bytes step 2) assertEquals(30309, written.sample(i))
+                assertArrayEquals(pcm.copyOf(bytes), written.copyOfRange(bytes, written.size))
+                assertEquals(listOf(30309 / 32768f, 0.125f), peaks)
+            }
+        } finally {
+            ShadowAudioTrack.removeAudioDataListener(callback)
+            ShadowMediaCodec.clearCodecs()
         }
     }
 

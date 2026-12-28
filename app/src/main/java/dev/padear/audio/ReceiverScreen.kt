@@ -5,13 +5,13 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -20,6 +20,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -48,6 +49,8 @@ internal fun ReceiverScreen(
     onReset: () -> Unit = {}, onResumeAudio: () -> Unit = {},
     rememberCode: Boolean = true, onRememberCode: (Boolean) -> Unit = {},
     version: String = "",
+    volume: Float = 1f, onVolume: (Float) -> Unit = {},
+    mixAudio: Boolean = true, onMixAudio: (Boolean) -> Unit = {},
 ) {
     BoxWithConstraints(Modifier.fillMaxSize().background(Paper).safeDrawingPadding()) {
         val wide = maxWidth >= 760.dp
@@ -70,7 +73,8 @@ internal fun ReceiverScreen(
             val hero = @Composable { Monitor(status, bluetooth, stable, onToggle, onReset, onResumeAudio) }
             val controls = @Composable {
                 Controls(status, bluetooth, stable, onTransport, onBuffer, onSettings,
-                    batteryExempt, onBatterySettings, rememberCode, onRememberCode)
+                    batteryExempt, onBatterySettings, rememberCode, onRememberCode,
+                    volume, onVolume, mixAudio, onMixAudio)
             }
             if (wide) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
@@ -205,9 +209,10 @@ private fun Controls(
     onSettings: () -> Unit,
     batteryExempt: Boolean, onBatterySettings: () -> Unit,
     rememberCode: Boolean, onRememberCode: (Boolean) -> Unit,
+    volume: Float, onVolume: (Float) -> Unit,
+    mixAudio: Boolean, onMixAudio: (Boolean) -> Unit,
 ) {
     val enabled = !status.running
-    val volume by ReceiverService.volume.collectAsStateWithLifecycle()
     Column(Modifier.fillMaxWidth().background(Color.White, CardShape).padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(13.dp)) {
         Text("传输方式", color = Ink, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
@@ -234,18 +239,22 @@ private fun Controls(
             TextButton(onClick = onSettings) { Text("蓝牙设置", color = Teal) }
         }
         Column {
-            Row {
+            Row(Modifier.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("应用音量", Modifier.weight(1f), color = Muted, fontSize = 14.sp)
-                Text("${(volume * 100).roundToInt()}%", color = Ink, fontSize = 14.sp)
+                if (abs(volume - 1f) > 0.005f) {
+                    TextButton(onClick = { onVolume(1f) }) { Text("默认 100%", color = Teal) }
+                }
+                val percent = "${(volume * 100).roundToInt()}%"
+                Text(if (volume > 1f) "$percent · 增益" else percent, color = Ink, fontSize = 14.sp)
             }
-            val slider = remember { SliderState(volume) }
-            Slider(state = slider, onValueChange = {
-                slider.value = it
-                ReceiverService.volume.value = it
-            },
+            // Keep the thumb controlled by the same value as the percentage and reset button.
+            @Suppress("DEPRECATION")
+            Slider(value = volume, onValueChange = onVolume, valueRange = 0f..4f,
                 colors = SliderDefaults.colors(thumbColor = Teal, activeTrackColor = Teal,
                     inactiveTrackColor = Color(0xffdbe8e5)))
         }
+        SettingSwitch("与其他应用同时播放", mixAudio, onMixAudio,
+            "不抢占也不让出音频焦点，可与平板应用同时出声")
         Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
             .clickable(onClick = onBatterySettings).heightIn(min = 48.dp),
             verticalAlignment = Alignment.CenterVertically) {
@@ -278,10 +287,15 @@ private fun Choice(first: String, second: String, right: Boolean, enabled: Boole
 }
 
 @Composable
-private fun SettingSwitch(text: String, checked: Boolean, onChange: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(text, Modifier.weight(1f), color = Ink, fontSize = 15.sp)
-        Switch(checked = checked, onCheckedChange = onChange)
+private fun SettingSwitch(text: String, checked: Boolean, onChange: (Boolean) -> Unit, hint: String = "") {
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+        .toggleable(checked, role = Role.Switch, onValueChange = onChange),
+        verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f).padding(end = 8.dp)) {
+            Text(text, color = Ink, fontSize = 15.sp)
+            if (hint.isNotEmpty()) Text(hint, color = Muted, fontSize = 13.sp, lineHeight = 19.sp)
+        }
+        Switch(checked = checked, onCheckedChange = null)
     }
 }
 

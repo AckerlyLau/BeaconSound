@@ -1,14 +1,22 @@
 package dev.padear.audio
 
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.assertRangeInfoEquals
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -32,16 +40,81 @@ class ScreenTest {
         val current = mutableStateOf(Status(phase = Phase.PLAYING, bufferMs = 18, outputLatencyMs = 180))
         ui.setContent {
             MaterialTheme {
-                ReceiverScreen(current.value, false, false, {}, {}, {}, {}, {}, false, {}, version = "1.3.0")
+                ReceiverScreen(current.value, false, false, {}, {}, {}, {}, {}, false, {}, version = "1.4.0")
             }
         }
-        ui.onNodeWithText("PadEar  ·  v1.3.0").assertIsDisplayed()
+        ui.onNodeWithText("PadEar  ·  v1.4.0").assertIsDisplayed()
         ui.onNodeWithText("端内缓冲 18 ms  ·  系统输出 ~180 ms").assertIsDisplayed()
         ui.runOnIdle { current.value = current.value.copy(outputLatencyMs = -1) }
         ui.onNodeWithText("端内缓冲 18 ms").assertIsDisplayed()
         ui.onNodeWithText("系统输出", substring = true).assertDoesNotExist()
         ui.runOnIdle { current.value = current.value.copy(phase = Phase.STANDBY) }
         ui.onNodeWithText("端内缓冲", substring = true).assertDoesNotExist()
+    }
+
+    @Test fun volumeSliderTracksExternalChangesBoostAndResetDuringPlayback() {
+        val volume = mutableFloatStateOf(1f)
+        ui.setContent {
+            MaterialTheme {
+                ReceiverScreen(Status(phase = Phase.PLAYING), false, false, {}, {}, {}, {}, {}, false, {},
+                    volume = volume.floatValue, onVolume = { volume.floatValue = it })
+            }
+        }
+        val slider = ui.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.SetProgress))
+        slider.performScrollTo().assertRangeInfoEquals(ProgressBarRangeInfo(1f, 0f..4f))
+        ui.onNodeWithText("100%").assertIsDisplayed()
+        ui.onNodeWithText("默认 100%").assertDoesNotExist()
+        slider.performSemanticsAction(SemanticsActions.SetProgress) { assertTrue(it(0f)) }
+        ui.onNodeWithText("0%").assertIsDisplayed()
+        slider.performSemanticsAction(SemanticsActions.SetProgress) { assertTrue(it(4f)) }
+        ui.onNodeWithText("400% · 增益").assertIsDisplayed()
+        ui.runOnIdle { volume.floatValue = 2.4f }
+        slider.assertRangeInfoEquals(ProgressBarRangeInfo(2.4f, 0f..4f))
+        ui.onNodeWithText("240% · 增益").assertIsDisplayed()
+        ui.onNodeWithText("默认 100%").performClick()
+        slider.assertRangeInfoEquals(ProgressBarRangeInfo(1f, 0f..4f))
+        ui.onNodeWithText("默认 100%").assertDoesNotExist()
+        ui.onNodeWithText("100%").assertIsDisplayed()
+    }
+
+    @Test fun mixSwitchRemainsAvailableInStandbyAndPlayback() {
+        val mixed = mutableStateOf(true)
+        val phase = mutableStateOf(Phase.STANDBY)
+        ui.setContent {
+            MaterialTheme {
+                ReceiverScreen(Status(phase = phase.value), false, false, {}, {}, {}, {}, {}, false, {},
+                    mixAudio = mixed.value, onMixAudio = { mixed.value = it })
+            }
+        }
+        val toggle = ui.onNodeWithText("与其他应用同时播放")
+        toggle.performScrollTo().assertIsOn().performClick()
+        toggle.assertIsOff()
+        ui.runOnIdle { phase.value = Phase.PLAYING }
+        toggle.performScrollTo().assertIsOff().performClick()
+        toggle.assertIsOn()
+        ui.onNodeWithText("不抢占也不让出音频焦点，可与平板应用同时出声").assertIsDisplayed()
+    }
+
+    @Test fun activityRestoresAndSavesAudioControlsBeforeReceiving() {
+        val app = RuntimeEnvironment.getApplication()
+        val prefs = Prefs(app)
+        prefs.volume = 2.4f
+        prefs.mixAudio = false
+        val activity = Robolectric.buildActivity(MainActivity::class.java).setup()
+        try {
+            ui.waitForIdle()
+            assertEquals(2.4f, ReceiverService.volume.value, 0f)
+            ui.onNodeWithText("240% · 增益").performScrollTo().assertIsDisplayed()
+            ui.onNodeWithText("默认 100%").performClick()
+            ui.onNodeWithText("与其他应用同时播放").performScrollTo().assertIsOff().performClick()
+            ui.waitForIdle()
+            assertEquals(1f, ReceiverService.volume.value, 0f)
+            assertEquals(1f, Prefs(app).volume, 0f)
+            assertTrue(Prefs(app).mixAudio)
+            assertNull(shadowOf(app).nextStartedService)
+        } finally {
+            activity.pause().stop().destroy()
+        }
     }
 
     @Test fun showsCodeAndLocksSettingsWhileWaiting() {

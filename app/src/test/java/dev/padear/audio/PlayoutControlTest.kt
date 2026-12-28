@@ -16,6 +16,61 @@ class PlayoutControlTest {
         return pcm.array()
     }
 
+    @Test fun gainLeavesQuietPlaybackUntouchedAndReusesTheBoostBuffer() {
+        val stage = GainStage()
+        val input = packet { it * 8 }
+        val original = input.copyOf()
+        for (gain in listOf(0f, 0.2f, 1f)) assertSame(input, stage.process(input, PCM_SIZE, gain))
+        val result = stage.process(input, PCM_SIZE, 2f)
+        assertNotSame(input, result)
+        repeat(240) {
+            assertEquals(it * 16, result.sample(it * 4))
+            assertEquals(-it * 16, result.sample(it * 4 + 2))
+        }
+        assertSame(result, stage.process(input, 236 * 4, 4f))
+        assertEquals(235 * 32, result.sample(235 * 4))
+        assertEquals(236 * 16, result.sample(236 * 4)) // No write beyond the resampled packet.
+        assertArrayEquals(original, input)
+    }
+
+    @Test fun softKneeIsContinuousMonotoneAndSymmetricEvenAtFourTimesGain() {
+        val stage = GainStage()
+        val stereo = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
+        var previous = 0
+        for (i in 0..32767) {
+            stereo.putShort(0, i.toShort()).putShort(2, (-i).toShort())
+            val out = stage.process(stereo.array(), 4, 4f)
+            val left = out.sample(0)
+            assertEquals(-left, out.sample(2))
+            assertTrue(left - previous in 0..4)
+            if (i <= 6963) assertEquals(i * 4 * 32767f / 32768f, left.toFloat(), 0.51f)
+            if (i == 8192) assertEquals(0.925f, left / 32767f, 0.00002f)
+            previous = left
+        }
+        assertTrue(previous in 32000..32766)
+        stereo.putShort(0, Short.MIN_VALUE)
+        assertTrue(stage.process(stereo.array(), 4, 4f).sample(0) in -32767..-32000)
+    }
+
+    @Test fun decodedOpusUsesOnlyTheReadableRangeAndTheSameGainAsLan() {
+        val stage = GainStage()
+        val pcm = packet { it * 136 }
+        val direct = ByteBuffer.allocateDirect(Stream.PCM_BYTES + 16)
+        direct.position(8)
+        repeat(4) { direct.put(pcm) }
+        direct.flip().position(8)
+        val decoded = direct.asReadOnlyBuffer()
+        assertNull(stage.process(decoded, 1f))
+        val lan = stage.process(pcm, pcm.size, 2.4f)
+        val expected = lan.copyOf(PCM_SIZE)
+        val boosted = stage.process(decoded, 2.4f)!!
+        assertSame(lan, boosted)
+        repeat(4) { assertArrayEquals(expected, boosted.copyOfRange(it * PCM_SIZE, (it + 1) * PCM_SIZE)) }
+        assertEquals(8, decoded.position())
+        assertEquals(Stream.PCM_BYTES, decoded.remaining())
+        assertArrayEquals(pcm, ByteArray(PCM_SIZE).also { decoded.get(it) })
+    }
+
     @Test fun resamplingPreservesStereoSlopeAcrossPacketAndRateChangesWithoutAllocating() {
         val resampler = MicroResampler()
         val first = packet { (it - 240) * 32 }

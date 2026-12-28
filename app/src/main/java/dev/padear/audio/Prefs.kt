@@ -8,6 +8,13 @@ import java.util.Date
 internal class Prefs(context: Context) {
     private val data = context.getSharedPreferences("padear", Context.MODE_PRIVATE)
 
+    var volume: Float
+        get() = data.getFloat("volume", 1f).coerceIn(0f, 4f)
+        set(value) = data.edit { putFloat("volume", value.coerceIn(0f, 4f)) }
+    var mixAudio: Boolean
+        get() = data.getBoolean("mix_audio", true)
+        set(value) = data.edit { putBoolean("mix_audio", value) }
+
     var rememberCode: Boolean
         get() = data.getBoolean("remember_code", true)
         set(value) = data.edit {

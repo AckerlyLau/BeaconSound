@@ -62,9 +62,11 @@ internal object Stream {
     }
 
     fun peak(pcm: ByteBuffer): Float {
-        val samples = pcm.duplicate().order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
         var max = 0
-        while (samples.hasRemaining()) max = maxOf(max, abs(samples.get().toInt()))
+        for (i in pcm.position() until pcm.limit() - 1 step 2) {
+            val sample = (pcm.get(i).toInt() and 255) or (pcm.get(i + 1).toInt() shl 8)
+            max = maxOf(max, abs(sample))
+        }
         return max / 32768f
     }
 }

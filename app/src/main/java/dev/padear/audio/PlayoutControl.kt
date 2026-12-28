@@ -2,6 +2,8 @@ package dev.padear.audio
 
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.abs
+import kotlin.math.round
 
 private const val PACKET_FRAMES = PCM_SIZE / 4
 private const val FRAMES_PER_MS = Stream.RATE / 1000
@@ -88,6 +90,38 @@ internal class PlayoutRegulator(stable: Boolean, private val startedMs: Long = 0
 
 internal fun ByteArray.sample(offset: Int) =
     (this[offset].toInt() and 255) or (this[offset + 1].toInt() shl 8)
+
+/** Keep the resampler's input and the decoder's read-only buffer intact. */
+internal class GainStage {
+    // One decoded Opus packet can contain up to 120 ms of stereo PCM16.
+    private val scratch = ByteArray(120 * FRAMES_PER_MS * 4)
+
+    fun process(input: ByteArray, bytes: Int, gain: Float): ByteArray {
+        if (gain <= 1f) return input
+        for (i in 0 until bytes step 2) {
+            val x = input.sample(i) / 32768f * gain
+            val d = abs(x) - 0.85f
+            val y = if (d <= 0f) x else {
+                val limited = 0.85f + 0.15f * d / (0.15f + d)
+                if (x < 0f) -limited else limited
+            }
+            val sample = round(y * 32767f).toInt().coerceIn(-32768, 32767)
+            scratch[i] = sample.toByte()
+            scratch[i + 1] = (sample shr 8).toByte()
+        }
+        return scratch
+    }
+
+    /** Null lets AudioTrack consume the decoder buffer directly. */
+    fun process(input: ByteBuffer, gain: Float): ByteArray? {
+        if (gain <= 1f) return null
+        val start = input.position()
+        val bytes = input.remaining()
+        input.get(scratch, 0, bytes)
+        input.position(start)
+        return process(scratch, bytes, gain)
+    }
+}
 
 /** PCM16 stereo. The caller writes only the first frames * 4 bytes before the next packet. */
 internal class MicroResampler {
